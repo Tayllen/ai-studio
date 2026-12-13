@@ -1,128 +1,180 @@
+"""Opt-in Rootless Docker checks: production images/cache read only, no live model calls."""
+import hashlib
+import json
+import os
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from core.v4.delivery_pipeline import DeliveryPipeline
 from core.v4.artifact_manager import ArtifactManager
+from core.v4.delivery_pipeline import DeliveryPipeline
 from core.v4.process_lock import execution_lock
+from core.v4.sandbox import DockerSandbox
+from core.v4.task_store import TaskStore
+from dashboard.backend.worker import development
+import main_v4
 
 
-with execution_lock():
+@unittest.skipUnless(os.environ.get('AI_STUDIO_LOCAL_DOCKER') == '1', 'explicit local Docker opt-in required')
+class DockerAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(execution_lock())
+        self.base = Path(self.enterContext(TemporaryDirectory(prefix='studio41-')))
+        self.root = self.base / 'sample'
+        self.root.mkdir()
+        for module in ('sandbox', 'build_engine', 'test_engine', 'quality_gate', 'diagnostics_engine',
+                       'repair_engine', 'delivery_pipeline'):
+            self.enterContext(patch(f'core.v4.{module}.ARCHIVE_LOG_DIR', self.base / 'logs'))
+        for key, path in {'sandbox.SANDBOX_DIR': 'sandbox', 'image_manager.BASE_DIR': 'images',
+                          'artifact_manager.ARTIFACT_DIR': 'artifacts',
+                          'package_manager.DEPENDENCY_WORK_DIR': 'deps'}.items():
+            self.enterContext(patch(f'core.v4.{key}', self.base / path))
+        (self.base / 'projects').mkdir()
+        self.enterContext(patch.object(development, 'WORKSPACE', self.base / 'projects'))
+        self.live = self.enterContext(patch('providers.model_router.ModelRouter.invoke',
+                                          side_effect=AssertionError('live model forbidden')))
+        self.calls = self.enterContext(patch('core.v4.model_limiter.LimitedModelRouter.invoke',
+                                           side_effect=AssertionError('unexpected repair')))
+        self.pulls = self.enterContext(patch('core.v4.image_manager.ImageManager.ensure',
+                                           side_effect=AssertionError('image pull forbidden')))
 
-    with TemporaryDirectory(
-        prefix="delivery-test-"
-    ) as directory:
+    def tearDown(self):
+        self.live.assert_not_called()
+        self.calls.assert_not_called()
+        self.pulls.assert_not_called()
+        docker = DockerSandbox()
+        for path in (self.base / 'logs/sandbox').glob('*.json'):
+            result = json.loads(path.read_text())
+            check = docker.docker(['ps', '-aq', '--filter', f'name=^/{result["container"]}$'])
+            self.assertEqual((check.returncode, check.stdout.strip()), (0, ''))
 
-        root = Path(directory)
+    def put(self, files):
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
 
-        source = root / "calculator.py"
+    def run_pipeline(self, expected='delivered'):
+        result = DeliveryPipeline().run(self.root)
+        messages = []
+        for folder in ('build', 'tests'):
+            for path in (self.base / 'logs' / folder).glob('*.json'):
+                for mod in json.loads(path.read_text())['modules']:
+                    if not mod['success']:
+                        messages.append((mod['language'], mod['status'], mod.get('error'),
+                                         (mod.get('result') or {}).get('stderr', '')[-650:]))
+        self.assertEqual(result['status'], expected, (result, messages))
+        if expected != 'delivered':
+            self.assertFalse(result['success'])
+            self.assertFalse(list((self.base / 'artifacts').glob('*/release_*')))
+            return
+        self.assertTrue(result['success'])
+        target = Path(result['delivery']['delivery_path'])
+        self.assertTrue(target.is_relative_to(self.base))
+        self.assertTrue(ArtifactManager().verify(target))
+        self.assertFalse(list((target / 'source').rglob('.studio-deps')))
+        self.assertFalse((target / 'source/.env').exists())
+        self.assertFalse((target / 'source/tasks.db').exists())
+        self.assertFalse((target / 'source/.v3.lock').exists())
+        return target
 
-        source.write_text(
-            "def add(a, b):\n"
-            "    return a + b\n",
-            encoding="utf-8",
-        )
+    def test_python_wheels_graph_worker_cli_and_release(self):
+        files = {'backend/requirements.txt': 'requests==2.32.5\n',
+                 'backend/main.py': 'import requests\ndef version(): return requests.__version__\n',
+                 'tests/test_main.py': 'import unittest\nfrom backend.main import version\n'
+                    'class Check(unittest.TestCase):\n def test_version(self): self.assertEqual(version(), "2.32.5")\n'}
+        tasks = [dict(id='api', title='api', description='demo', role='backend', dependencies=[],
+                      deliverables=['backend/main.py', 'backend/requirements.txt']),
+                 dict(id='qa', title='qa', description='demo', role='tester', dependencies=['api'],
+                      deliverables=['tests/test_main.py'])]
+        job = {'id': 'job_0123456789abcdef', 'plan': {'tasks': tasks}, 'requirement': 'offline wheel check',
+               'project_id': None}
+        adapter = development.DevelopmentAdapter()
+        self.root = adapter.initialize_project(job)
+        self.put({'.env': 'IGNORE_ME=1'})
+        def fixture(role, prompt):
+            paths = next(t['deliverables'] for t in tasks if t['role'] == role)
+            return json.dumps({'files': [{'path': name, 'content': files[name]} for name in paths]})
+        with patch('core.v4.model_limiter.LimitedModelRouter.invoke', side_effect=fixture) as local:
+            first = adapter.execute(job, self.root, lambda stage: None)
+            self.assertTrue(first['success'], first)
+            self.assertEqual(local.call_count, 2)
+        self.assertEqual(TaskStore(self.root).summary(), {'completed': 2})
+        self.assertTrue(main_v4.execute_project(self.root))
+        self.assertEqual(len(list((self.base / 'logs/quality').glob('*.json'))), 1)
+        target = self.run_pipeline()
+        self.assertEqual(target.name, first['delivery']['release_id'])
+        self.assertTrue(main_v4.execute_project(self.root, new_release=True))
+        self.assertEqual(len(list(target.parent.glob('release_*'))), 2)
+        self.assertEqual(len(list((self.base / 'logs/quality').glob('*.json'))), 2)
+        (target / 'source/backend/main.py').write_text('modified')
+        with self.assertRaises(RuntimeError):
+            ArtifactManager().verify(target)
+        self.assertEqual(DeliveryPipeline().run(self.root)['status'], 'pipeline_failed')
 
-        (root / "test_calculator.py").write_text(
-            """
-import unittest
-from calculator import add
+    def test_real_failure_fixture_repair_rebase_and_resume(self):
+        tasks = [dict(id='api', title='api', description='demo', role='backend', dependencies=[],
+                      deliverables=['backend/main.py']),
+                 dict(id='qa', title='qa', description='demo', role='tester', dependencies=['api'],
+                      deliverables=['tests/test_main.py'])]
+        job = {'id': 'job_0123456789abcdef', 'plan': {'tasks': tasks}, 'requirement': 'offline repair',
+               'project_id': None}
+        adapter = development.DevelopmentAdapter()
+        self.root = adapter.initialize_project(job)
+        def message(name, content):
+            return json.dumps({'files': [{'path': name, 'content': content}]})
+        fixed = 'value=42\n'
+        responses = [message('backend/main.py', 'value=0\n'),
+                     message('tests/test_main.py', 'import unittest\nfrom backend.main import value\n'
+                             'class API(unittest.TestCase):\n def test_value(self): self.assertEqual(value, 42)\n'),
+                     message('backend/main.py', fixed)]
+        with patch('core.v4.model_limiter.LimitedModelRouter.invoke', side_effect=responses) as local:
+            first = adapter.execute(job, self.root, lambda stage: None)
+            self.assertEqual(first.get('repair_status'), 'repaired', first)
+            self.assertTrue(first['success'], first)
+            self.assertEqual(local.call_count, 3)
+        task = next(t for t in TaskStore(self.root).get_tasks() if t['id'] == 'api')
+        digest = json.loads(task['result'])['deliverable_sha256']['backend/main.py']
+        self.assertEqual(digest, hashlib.sha256(fixed.encode()).hexdigest())
+        with patch('workflows.dev_workflow_v4.preflight', return_value={'blockers': {'python': 'missing'}}):
+            resumed = adapter.execute(job, self.root, lambda stage: None)
+        self.assertTrue(resumed['reused'])
+        self.assertEqual(first['delivery']['release_id'], resumed['delivery']['release_id'])
+        self.assertEqual(len(list((self.base / 'logs/quality').glob('*.json'))), 2)
 
-class CalculatorTest(unittest.TestCase):
+    def test_mixed_html_contract_and_python(self):
+        self.put({'frontend/web/index.html': '<!doctype html><title>Offline</title>\n',
+                  'tests/frontend/web/test_page.py': 'import unittest\nfrom pathlib import Path\n'
+                  'class Page(unittest.TestCase):\n def test_title(self): self.assertIn("<title>Offline</title>", Path("index.html").read_text())\n',
+                  'backend/main.py': 'answer=42\n',
+                  'tests/test_main.py': 'import unittest\nfrom backend.main import answer\n'
+                  'class API(unittest.TestCase):\n def test_answer(self): self.assertEqual(answer,42)\n'})
+        self.run_pipeline()
+        tests = json.loads(next((self.base / 'logs/tests').glob('*.json')).read_text())
+        self.assertEqual({m['language']: m['test_count'] for m in tests['modules']}, {'python': 1, 'static_web': 1})
 
-    def test_add(self):
-        self.assertEqual(add(10, 20), 30)
-""",
-            encoding="utf-8",
-        )
+    def test_go(self):
+        self.put({'backend/go.mod': 'module example.local/calc\n\ngo 1.25\n',
+                  'backend/main.go': 'package calc\nfunc Add(a,b int) int {return a+b}\n',
+                  'tests/calc_test.go': 'package calc\nimport "testing"\nfunc TestAdd(t *testing.T) {if Add(2,3)!=5 { t.Fatal("sum") }}\n'})
+        self.run_pipeline()
 
-        (root / ".env").write_text(
-            "TEST_SECRET=DO_NOT_COPY",
-            encoding="utf-8",
-        )
+    def test_php(self):
+        self.put({'backend/calc.php': '<?php function add($a,$b){return $a+$b;}\n',
+                  'tests/test_calc.php': '<?php require __DIR__."/../calc.php"; assert(add(2,3)===5);\n'})
+        self.run_pipeline()
 
-        pipeline = DeliveryPipeline()
+    def test_skipped_python_is_not_verification(self):
+        self.put({'backend/main.py': 'value=1\n', 'tests/test_example.py': 'import unittest\n'
+                  'class Case(unittest.TestCase):\n @unittest.skip("fixture")\n def test_skip(self): pass\n'})
+        self.run_pipeline('verification_incomplete')
 
-        report = pipeline.run(root)
+    def test_missing_wheel_never_triggers_ai(self):
+        self.put({'backend/requirements.txt': 'example-offline-fixture==0.0.0\n',
+                  'backend/main.py': 'value=1\n', 'tests/test_example.py': 'import unittest\n'})
+        self.run_pipeline('environment_unavailable')
 
-        assert report["success"], report
 
-        assert report["status"] == "delivered"
-
-        print("[PASS] 真实质量验收")
-        print("[PASS] 自动交付")
-
-        target = Path(
-            report["delivery"]["delivery_path"]
-        )
-
-        assert target.is_dir()
-
-        assert (
-            target / "source/calculator.py"
-        ).is_file()
-
-        assert not (
-            target / "source/.env"
-        ).exists()
-
-        print("[PASS] 凭据文件排除")
-
-        manager = ArtifactManager()
-
-        assert manager.verify(target)
-
-        print("[PASS] SHA256完整性校验")
-
-        try:
-
-            manager.deliver(
-                root,
-                {"success": False},
-            )
-
-        except RuntimeError:
-
-            print("[PASS] 拒绝未通过验收的项目")
-
-        else:
-
-            raise AssertionError(
-                "错误项目被允许交付"
-            )
-
-        delivered_source = (
-            target / "source/calculator.py"
-        )
-
-        original = delivered_source.read_bytes()
-
-        try:
-
-            delivered_source.write_text(
-                "modified",
-                encoding="utf-8",
-            )
-
-            try:
-
-                manager.verify(target)
-
-            except RuntimeError:
-
-                print("[PASS] 交付文件篡改检测")
-
-            else:
-
-                raise AssertionError(
-                    "未检测到文件修改"
-                )
-
-        finally:
-
-            delivered_source.write_bytes(original)
-
-        assert manager.verify(target)
-
-        print("交付目录:", target)
-
-print("\nALL DELIVERY PIPELINE TESTS PASSED")
+if __name__ == '__main__':
+    unittest.main()

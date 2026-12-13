@@ -134,6 +134,12 @@ class DiagnosticsEngine:
             return "version_error"
 
         if any(item in lower for item in (
+            "enotcached",
+            "no cached version",
+            "cannot access central",
+            "has not been downloaded from it before",
+            "no matching package named",
+            "could not find package",
             "no matching distribution found",
             "could not find a version",
             "modulenotfounderror",

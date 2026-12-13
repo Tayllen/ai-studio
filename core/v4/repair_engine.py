@@ -14,6 +14,7 @@ from core.v4.model_limiter import LimitedModelRouter
 from core.v4.quality_gate import QualityGate
 
 from core.v4.repair_transaction import RepairTransaction
+from core.v4.workspace_manager import WorkspaceManager
 
 from core.v4.repair_policy import (
     MAX_REPAIR_FILES,
@@ -328,8 +329,22 @@ class RepairEngine:
         history = []
 
         fingerprints = set()
+        workspace = WorkspaceManager()
+        expected = workspace.hashes(root)
+        repaired = {}
+
+        def check_source():
+            if workspace.hashes(root) != expected:
+                raise RuntimeError("验收或修复期间源文件发生外部变化，停止操作")
 
         report = self.quality.run(root)
+        check_source()
+
+        if report["status"] in ("environment_unavailable", "verification_incomplete"):
+            return self.save({
+                "status": report["status"], "success": False,
+                "attempts": 0, "quality": report,
+            })
 
         if report["success"]:
 
@@ -424,9 +439,16 @@ class RepairEngine:
 
                     fingerprints.add(fingerprint)
 
+                    check_source()
+                    if not changes.keys() <= expected.keys():
+                        raise PermissionError("禁止修改验收范围外的文件")
                     transaction.apply(changes)
-
+                    repaired.update({name: hashlib.sha256(text.encode("utf-8")).hexdigest()
+                                     for name, text in changes.items()})
+                    expected.update(repaired)
+                    check_source()
                     report = self.quality.run(root)
+                    check_source()
 
                     history.append({
                         "attempt": attempt,
@@ -436,15 +458,19 @@ class RepairEngine:
 
                     if report["success"]:
 
-                        transaction.commit()
-
-                        return self.save({
+                        result = self.save({
                             "status": "repaired",
+                            "repair_hashes": repaired,
                             "success": True,
                             "attempts": attempt,
                             "history": history,
                             "quality": report,
                         })
+                        check_source()
+                        transaction.commit()
+                        return result
+                    if report["status"] in ("environment_unavailable", "verification_incomplete"):
+                        break
 
                 except Exception as error:
 
@@ -457,7 +483,8 @@ class RepairEngine:
                     break
 
         return self.save({
-            "status": "repair_failed",
+            "status": (report["status"] if report["status"] in ("environment_unavailable", "verification_incomplete")
+                       else "repair_failed"),
             "success": False,
             "history": history,
             "rollback": True,

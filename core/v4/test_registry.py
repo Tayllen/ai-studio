@@ -48,12 +48,14 @@ TEST_REGISTRY = {
             do
                 [ -f "$file" ] || continue
 
+                [ -s "$file" ] || continue
                 found=1
 
                 php \
                     -d zend.assertions=1 \
                     -d assert.exception=1 \
                     "$file"
+                echo STUDIO_PHP_TEST_PASSED
             done
 
             test "$found" = 1
@@ -66,27 +68,29 @@ TEST_REGISTRY = {
     },
 
     "nodejs": {
-        "enabled": False,
+        "enabled": True, "role": "backend", "timeout": 900,
+        "framework": "npm test", "command": ["npm", "test"],
     },
-
     "java_maven": {
-        "enabled": False,
+        "enabled": True, "role": "java_build", "timeout": 1200,
+        "framework": "surefire", "command": ["mvn", "-o", "-B", "-DfailIfNoTests=true", "test"],
     },
-
     "java_gradle": {
-        "enabled": False,
+        "enabled": True, "role": "java_build", "timeout": 1200,
+        "framework": "gradle test",
+        "command": ["gradle", "--offline", "--no-daemon", "--console=plain", "--rerun-tasks", "test"],
     },
-
     "rust": {
-        "enabled": False,
+        "enabled": True, "role": "java_build", "timeout": 1200,
+        "framework": "cargo test", "command": ["cargo", "test", "--offline", "--locked"],
     },
-
     "flutter": {
-        "enabled": False,
+        "enabled": True, "role": "java_build", "timeout": 1200,
+        "framework": "flutter test", "command": ["flutter", "test", "--no-pub", "--reporter=expanded"],
     },
-
     "static_web": {
-        "enabled": False,
+        "enabled": True, "role": "frontend_web", "timeout": 600,
+        "framework": "HTML contract (unittest)", "command": ["python", "-m", "unittest", "discover", "-v"],
     },
 }
 

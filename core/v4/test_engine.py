@@ -1,4 +1,4 @@
-from core.v4.test_scope import resolve_test_modules
+from core.v4.test_scope import resolve_test_modules, external_tests, copy_external_tests
 import json
 import time
 import uuid
@@ -16,6 +16,8 @@ from core.v4.storage_manager import StorageManager
 from core.v4.diagnostics_engine import DiagnosticsEngine
 
 from core.v4.test_registry import get_test_config
+from core.v4.acceptance import local_image, Unavailable
+from core.v4.offline_env import prepare_command, executed_tests
 from core.v4.test_detector import TestDetector
 
 
@@ -61,9 +63,12 @@ class TestEngine:
             language,
         )
 
-        report["test_files"] = files
+        if module.get("separate_web_tests"):
+            files = [name for name in files if not name.startswith("tests/frontend/")]
+        extra = external_tests(module)
+        report["test_files"] = files + ["external/" + name for name in extra]
 
-        if not files:
+        if not files and not extra:
 
             report["status"] = "no_tests"
 
@@ -73,7 +78,8 @@ class TestEngine:
 
             self.storage.check_ready()
 
-            image = self.images.ensure(language)
+            runner = "python" if language == "static_web" else language
+            image = local_image(self.images, runner)
 
             task_id = (
                 "test-"
@@ -92,24 +98,36 @@ class TestEngine:
                 workspace,
             )
 
+            copy_external_tests(module, extra, workspace)
             command = config["command"]
 
-            if language == "python":
+            if runner == "python":
+                # Unittest in Python 3.13 needs packages for nested discovery.
+                for test_file in (workspace / "tests").rglob("test*.py"):
+                    if module.get("separate_web_tests") and test_file.is_relative_to(workspace / "tests/frontend"):
+                        continue
+                    parent = test_file.parent
+                    while parent != workspace / "tests":
+                        (parent / "__init__.py").touch(exist_ok=True)
+                        parent = parent.parent
 
+                start = "tests" if (workspace / "tests").is_dir() else "."
+                if module.get("separate_web_tests") and (workspace / "tests/frontend").is_dir():
+                    # Move other modules' contracts outside unittest discovery, in the sandbox only.
+                    (workspace / "tests/frontend").rename(workspace / ".studio-web-contracts")
                 command = [
                     "python",
                     "-m",
                     "unittest",
                     "discover",
                     "-s",
-                    "tests" if (
-                        workspace / "tests"
-                    ).is_dir() else ".",
+                    start,
                     "-p",
                     "test*.py",
                     "-v",
                 ]
 
+            command = prepare_command(language, workspace, image["id"], command, testing=True)
             result = self.executor.execute(
                 task_id=task_id,
                 image=image["image"],
@@ -133,41 +151,43 @@ class TestEngine:
             # 防止 unittest 执行了0个测试，
             # 却返回退出码0。
 
-            if language == "python":
+            if runner == "python":
 
-                match = re.search(
-                    r"Ran (\d+) tests?",
-                    output,
-                )
-
-                if match:
-
-                    count = int(match.group(1))
-
-                    report["test_count"] = count
-
-                    if count == 0:
-
+                runs = re.findall(r"^Ran (\d+) tests?\b", output, re.MULTILINE)
+                if success and runs:
+                    skipped = re.findall(r"^OK \(skipped=(\d+)", output, re.MULTILINE)
+                    count = int(runs[-1]) - (int(skipped[-1]) if skipped else 0)
+                    report["test_count"] = max(0, count)
+                    if count <= 0:
                         success = False
-
                         status = "no_tests"
-
                 elif success:
-
                     success = False
-
                     status = "unverified"
 
             # Go 的成功退出不一定意味着
             # 实际执行了测试函数。
 
             if language == "go" and success:
-
-                if "=== RUN" not in output:
+                report["test_count"] = len(re.findall(r"^--- PASS: ", output, re.MULTILINE))
+                if not report["test_count"]:
 
                     success = False
 
                     status = "no_tests"
+
+            if success and language == "php":
+                report["test_count"] = output.splitlines().count("STUDIO_PHP_TEST_PASSED")
+                if not report["test_count"]:
+                    success = False
+                    status = "unverified"
+
+            if success and language in {"java_maven", "java_gradle", "nodejs", "rust", "flutter"}:
+                count = executed_tests(language, output)
+                report["test_count"] = count
+                if count is None or count <= 0:
+                    success = False
+                    status = "unverified" if count is None else "no_tests"
 
             report.update({
                 "task_id": task_id,
@@ -187,6 +207,9 @@ class TestEngine:
                         report
                     )
                 )
+
+        except Unavailable as error:
+            report.update(status="environment_unavailable", error=str(error))
 
         except Exception as error:
 
@@ -259,6 +282,7 @@ class TestEngine:
             "failed": counts.get("failed", 0),
             "no_tests": counts.get("no_tests", 0),
             "unsupported": counts.get("unsupported", 0),
+            "environment_unavailable": counts.get("environment_unavailable", 0),
             "success": bool(reports) and all(
                 item["success"]
                 for item in reports

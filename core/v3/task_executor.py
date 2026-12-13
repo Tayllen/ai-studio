@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 import re
@@ -33,8 +34,10 @@ class TaskExecutor:
         self,
         project_path,
         store,
-        router=None
+        router=None,
+        *, create_only=False,
     ):
+        self.create_only = create_only
 
         self.root = Path(project_path).resolve()
         self.store = store
@@ -226,6 +229,9 @@ class TaskExecutor:
                 task["deliverables"]
             )
 
+            if self.create_only and any(value is not None for value in before.values()):
+                raise RuntimeError("目标文件已存在，未自动覆盖")
+
             context = self.context.build(
                 task,
                 plan,
@@ -286,13 +292,21 @@ class TaskExecutor:
                 result
             )
 
+            if snapshot(self.root, task["deliverables"]) != before:
+                raise RuntimeError("生成期间交付文件已被修改，保留现场")
+
             for filename, content in files.items():
 
-                status = write_if_changed(
-                    self.root,
-                    filename,
-                    content
-                )
+                if self.create_only:
+                    target = self.root / filename
+                    if target.resolve() != target or not target.is_relative_to(self.root):
+                        raise PermissionError("交付路径已发生变化")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("xb") as output:
+                        output.write(content.encode("utf-8"))
+                    status = "written"
+                else:
+                    status = write_if_changed(self.root, filename, content)
 
                 log(
                     "文件交付",
@@ -315,6 +329,10 @@ class TaskExecutor:
                 task["deliverables"]
             )
 
+            if after != {name: hashlib.sha256(text.encode("utf-8")).hexdigest()
+                         for name, text in files.items()}:
+                raise RuntimeError("交付内容写入后发生变化")
+
             changed = compare_changes(
                 before,
                 after
@@ -323,6 +341,7 @@ class TaskExecutor:
             report = {
                 "summary": result.get("summary", ""),
                 "changed_files": changed,
+                "deliverable_sha256": after,
                 "validation": "basic_passed",
                 "build": "not_executed",
                 "tests": "not_executed"

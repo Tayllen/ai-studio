@@ -8,6 +8,7 @@ from core.v4.config import ARCHIVE_LOG_DIR
 from core.v4.storage_manager import StorageManager
 from core.v4.repair_engine import RepairEngine
 from core.v4.artifact_manager import ArtifactManager
+from core.v4.process_lock import execution_lock
 
 
 class DeliveryPipeline:
@@ -15,15 +16,13 @@ class DeliveryPipeline:
     def __init__(
         self,
         repair_engine=None,
+        *, expected_outputs=None,
     ):
 
         self.storage = StorageManager()
 
-        self.repair = (
-            repair_engine
-            if repair_engine is not None
-            else RepairEngine()
-        )
+        self.repair = repair_engine
+        self.expected_outputs = expected_outputs or {}
 
         self.artifacts = ArtifactManager()
 
@@ -57,56 +56,53 @@ class DeliveryPipeline:
 
         return report
 
-    def run(self, project_path):
+    def _execute(self, root, report, *, new_release, revalidate, blockers):
+        before = self.artifacts.workspace.hashes(root)
+        if not before or any(before.get(k) != v for k, v in self.expected_outputs.items()):
+            raise RuntimeError("交付文件与汇总阶段不一致")
+        if not (new_release or revalidate):
+            cached = self.artifacts.lookup(root, before)
+            if cached is not None:
+                report.update(delivery=cached, success=True, status="delivered", reused=True)
+                return
+        if blockers:
+            report.update(status="environment_unavailable", acceptance=blockers)
+            return
 
+        print("\n===== 自动质量验收及AI修复 =====", flush=True)
+        if self.repair is None:
+            self.repair = RepairEngine()
+        repair = self.repair.run(root)
+        report.update(repair_report=repair.get("report_path"), repair_status=repair["status"])
+        if not repair["success"]:
+            status = repair["status"]
+            report["status"] = (status if status in ("environment_unavailable", "verification_incomplete")
+                                else "quality_failed")
+            return
+
+        changed = repair.get("repair_hashes", {})
+        if changed and (repair["status"] != "repaired" or not changed.keys() <= before.keys()):
+            raise RuntimeError("修复摘要无效")
+        expected = {**before, **changed}
+        if self.artifacts.workspace.hashes(root) != expected:
+            raise RuntimeError("验收期间源文件被修改，拒绝发布")
+        print("\n===== 自动项目交付 =====", flush=True)
+        delivery = self.artifacts.deliver(root, repair, hashes=expected, new_release=new_release)
+        report.update(delivery=delivery, success=True, status="delivered", reused=delivery["reused"],
+                      repair_hashes=changed)
+
+    def run(self, project_path, *, new_release=False, revalidate=False, blockers=None):
         started = time.monotonic()
-
         root = Path(project_path).resolve()
-
-        report = {
-            "project": str(root),
-            "success": False,
-            "status": "pending",
-        }
-
+        report = {"project": str(root), "success": False, "status": "pending"}
         try:
-
             self.storage.check_ready()
-
-            print(
-                "\n===== 自动质量验收及AI修复 =====",
-                flush=True,
-            )
-
-            repair = self.repair.run(root)
-
-            report["repair_report"] = repair.get(
-                "report_path"
-            )
-
-            report["repair_status"] = repair["status"]
-
-            if not repair["success"]:
-
-                report["status"] = "quality_failed"
-
-            else:
-
-                print(
-                    "\n===== 自动项目交付 =====",
-                    flush=True,
-                )
-
-                delivery = self.artifacts.deliver(
-                    root,
-                    repair,
-                )
-
-                report["delivery"] = delivery
-
-                report["success"] = delivery["success"]
-
-                report["status"] = delivery["status"]
+            lock = self.artifacts.project_dir(root) / ".delivery.lock"
+            if lock.is_symlink():
+                raise PermissionError("交付锁禁止使用链接")
+            with execution_lock(lock):
+                self._execute(root, report, new_release=new_release,
+                              revalidate=revalidate, blockers=blockers)
 
         except Exception as error:
 
@@ -125,8 +121,6 @@ class DeliveryPipeline:
 if __name__ == "__main__":
 
     import argparse
-
-    from core.v4.process_lock import execution_lock
 
     parser = argparse.ArgumentParser()
 

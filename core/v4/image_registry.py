@@ -39,6 +39,12 @@ IMAGE_REGISTRY = {
         "role": "frontend_web",
         "timeout": 600,
     },
+    "flutter": {
+        "image": "localhost/ai-studio/flutter-web:offline",
+        "local_only": True,
+        "role": "java_build",
+        "timeout": 1200,
+    },
     "rust": {
         "image": "rust:1.90-bookworm",
         "role": "java_build",

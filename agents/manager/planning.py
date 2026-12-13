@@ -11,7 +11,7 @@ class ManagerPlanner:
     def __init__(self):
         self.router = ModelRouter()
 
-    def plan(self, requirement):
+    def plan(self, requirement, *, acceptance=None):
 
         stacks = (
             ROOT / "config/tech_stacks.json"
@@ -110,6 +110,19 @@ frontend_h5, frontend_admin, backend, tester
 
 JSON结构示例：
 {json.dumps(schema, ensure_ascii=False, indent=2)}
+"""
+
+        if acceptance is not None:
+            prompt += "\n本机验收镜像（installed 仅代表镜像就绪）：" + json.dumps(acceptance, ensure_ascii=False)
+            prompt += """
+尊重用户指定的技术栈，不得把未就绪的镜像或依赖描述成已验证。
+优先使用可验收的栈，每个模块都要有实际测试。Python 使用 unittest，
+依赖在 requirements.txt 逐项固定 name==version，测试可位于 tests/test_*.py。
+Node 使用 npm、package-lock.json、build/test 脚本，测试输出 TAP、Jest 或 Vitest 统计。
+Java 选择 Maven 或 Gradle，Go 使用 go.mod，Rust 使用 Cargo.lock。
+Flutter 提供 pubspec.yaml 和 pubspec.lock，只支持 Web 离线验收，不能声称完成原生打包。
+独立静态页面要有读取 HTML 内容并断言的 Python unittest，混合项目放 tests/frontend/web/ 等镜像目录。
+多模块测试在 tests/ 下镜像业务目录（例如 tests/frontend/web/、tests/backend/），不得省略构建清单。
 """
 
         content = self.router.invoke(

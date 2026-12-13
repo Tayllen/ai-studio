@@ -13,6 +13,8 @@ from core.v4.sandbox_executor import SandboxExecutor
 from core.v4.storage_manager import StorageManager
 from core.v4.workspace_manager import WorkspaceManager
 from core.v4.build_registry import get_build_config
+from core.v4.acceptance import local_image, Unavailable
+from core.v4.offline_env import prepare_command
 
 
 class BuildEngine:
@@ -66,7 +68,7 @@ class BuildEngine:
 
             # 当前 Go 构建仅支持无外部依赖，
             # 或依赖已经由受控机制准备好的项目。
-            image = self.images.ensure(language)
+            image = local_image(self.images, language)
 
             task_id = (
                 "build-"
@@ -121,6 +123,7 @@ class BuildEngine:
                     *command,
                 ]
 
+            command = prepare_command(language, workspace, image["id"], command)
             result = self.executor.execute(
                 task_id=task_id,
                 image=image["image"],
@@ -143,6 +146,9 @@ class BuildEngine:
                 "success": result.success,
                 "result": asdict(result),
             })
+
+        except Unavailable as error:
+            report.update(status="environment_unavailable", error=str(error))
 
         except Exception as error:
 
@@ -206,6 +212,9 @@ class BuildEngine:
                 for item in reports
             ),
             "modules": reports,
+            "environment_unavailable": sum(
+                item["status"] == "environment_unavailable" for item in reports
+            ),
         }
 
         self.log_root.mkdir(

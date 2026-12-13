@@ -15,6 +15,7 @@ class RepairTransaction:
         self.root = Path(project_path).resolve()
 
         self.originals = {}
+        self.written = {}
 
         self.committed = False
 
@@ -63,31 +64,33 @@ class RepairTransaction:
                     target.read_bytes()
                 )
 
-            self.write_atomic(
-                target,
-                content.encode("utf-8"),
-            )
+            if filename in self.written and target.read_bytes() != self.written[filename]:
+                raise RuntimeError("修复目标已发生外部变化")
+            data = content.encode("utf-8")
+            self.write_atomic(target, data)
+            self.written[filename] = data
 
     def rollback(self):
 
-        for filename, content in self.originals.items():
-
-            target = validate_repair_path(
-                self.root,
-                filename,
-            )
-
-            self.write_atomic(
-                target,
-                content,
-            )
-
+        conflicts = []
+        for filename, written in self.written.items():
+            try:
+                target = validate_repair_path(self.root, filename)
+                if target.read_bytes() != written:
+                    conflicts.append(filename)
+                    continue
+                self.write_atomic(target, self.originals[filename])
+            except OSError:
+                conflicts.append(filename)
         self.originals.clear()
+        self.written.clear()
+        if conflicts:
+            raise RuntimeError("回滚冲突，保留现场: " + ", ".join(conflicts))
 
     def commit(self):
 
         self.committed = True
-
+        self.written.clear()
         self.originals.clear()
 
     def __enter__(self):

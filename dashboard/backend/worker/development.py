@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from agents.manager.planning import ManagerPlanner
+from core.v4.acceptance import plan_project
 
 from core.v4.task_store import TaskStore
 from core.v4.dependency_manager import validate_tasks
@@ -47,9 +48,7 @@ class DevelopmentAdapter:
             flush=True,
         )
 
-        planner = ManagerPlanner()
-
-        plan = planner.plan(requirement)
+        plan = plan_project(requirement)
 
         self.validate_plan(plan)
 

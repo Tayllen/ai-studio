@@ -141,6 +141,9 @@ class ImageManager:
 
                 if info is None:
 
+                    if config.get("local_only"):
+                        raise RuntimeError(f"仅允许本地预置镜像: {image}")
+
                     disks = self.storage.disk_status()
 
                     if disks["D"]["free_gb"] < 40:

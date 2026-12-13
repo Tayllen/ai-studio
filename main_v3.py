@@ -34,7 +34,7 @@ def save_json(path, data):
     )
 
 
-def new_project():
+def new_project(*, create_plan=None):
 
     requirement = input(
         "\n请输入软件开发需求："
@@ -45,9 +45,7 @@ def new_project():
 
     print("\n[项目经理] 开始统一规划")
 
-    plan = ManagerPlanner().plan(
-        requirement
-    )
+    plan = (create_plan or ManagerPlanner().plan)(requirement)
 
     print(
         json.dumps(

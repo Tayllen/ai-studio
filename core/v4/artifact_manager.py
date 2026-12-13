@@ -12,6 +12,10 @@ from core.v4.workspace_manager import WorkspaceManager
 from core.v4.storage_manager import StorageManager
 
 
+# Bump this namespace whenever acceptance semantics invalidate earlier deliveries.
+POLICY = "v41"
+
+
 class ArtifactManager:
 
     def __init__(self):
@@ -71,218 +75,113 @@ class ArtifactManager:
         }
 
     def verify(self, directory):
-
-        root = Path(directory).resolve()
-
-        if not root.is_relative_to(self.root):
-
-            raise PermissionError("交付目录越权")
-
-        manifest = json.loads(
-            (root / "manifest.json").read_text(
-                encoding="utf-8"
-            )
-        )
-
-        expected = {}
-
-        for item in manifest["files"]:
-
-            filename = item["path"]
-
-            path = (root / filename).resolve()
-
-            if not path.is_relative_to(root):
-
-                raise PermissionError(
-                    "交付清单路径越权"
-                )
-
-            if filename in expected:
-
-                raise RuntimeError(
-                    "交付清单包含重复文件"
-                )
-
-            expected[filename] = item["sha256"]
-
-        actual = {}
-
-        for path in root.rglob("*"):
-
-            if path.is_symlink():
-
-                raise PermissionError(
-                    "交付目录包含符号链接"
-                )
-
-            if not path.is_file():
-
-                continue
-
-            filename = path.relative_to(root).as_posix()
-
-            if filename == "manifest.json":
-
-                continue
-
-            actual[filename] = self.sha256(path)
-
-        if actual != expected:
-
-            raise RuntimeError(
-                "交付物完整性校验失败"
-            )
-
+        root = Path(directory).absolute()
+        if root.resolve() != root or not root.is_relative_to(self.root) or root == self.root:
+            raise PermissionError("交付目录越权或为链接")
+        path = root / "manifest.json"
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("交付清单缺失或为链接")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        actual = self.create_manifest(root)
+        files = [f for f in actual["files"] if f["path"] != "manifest.json"]
+        if (manifest.get("files") != files or manifest.get("total_files") != len(files)
+                or manifest.get("total_bytes") != sum(f["bytes"] for f in files)):
+            raise RuntimeError("交付物完整性校验失败")
         return True
 
-    def deliver(
-        self,
-        project_path,
-        repair_report,
-    ):
-
-        self.storage.check_ready()
-
-        if not repair_report.get("success"):
-
-            raise RuntimeError(
-                "项目未通过自动修复及质量验收"
-            )
-
-        quality = repair_report.get("quality") or {}
-
-        if (
-            not quality.get("success")
-            or quality.get("status") != "passed"
-            or not (quality.get("build") or {}).get("success")
-            or not (quality.get("tests") or {}).get("success")
-        ):
-
-            raise RuntimeError(
-                "缺少通过的真实构建或测试报告"
-            )
-
-        source = Path(project_path).resolve()
-
-        project_id = source.name
-
-        if not re.fullmatch(
-            r"[A-Za-z0-9_-]+",
-            project_id,
-        ):
-
+    def project_dir(self, source):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", source.name):
             raise ValueError("非法项目编号")
-
-        project_dir = self.root / project_id
-
-        if project_dir.is_symlink():
-
+        directory = self.root / source.name
+        if directory.is_symlink():
             raise PermissionError("非法交付目录")
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
 
-        project_dir.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+    def _validate_release(self, target, source, hashes, *, reused):
+        self.verify(target)
+        manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+        summary = json.loads((target / "reports/repair_report.json").read_text(encoding="utf-8"))
+        fingerprint = self.workspace.fingerprint(hashes)
+        expected = {"source/" + name: digest for name, digest in hashes.items()}
+        actual = {item["path"]: item["sha256"] for item in manifest["files"]}
+        if (manifest.get("policy") != POLICY or manifest.get("project_id") != source.name
+                or manifest.get("release_id") != target.name
+                or manifest.get("source_sha256") != fingerprint or not hashes
+                or set(actual) != set(expected) | {"reports/repair_report.json", "DELIVERY.md"}
+                or any(actual.get(k) != v for k, v in expected.items())
+                or summary.get("source_sha256") != fingerprint
+                or summary.get("quality_status") != "passed"
+                or summary.get("build_passed") is not True or summary.get("tests_passed") is not True
+                or summary.get("build_modules", 0) < 1 or summary.get("test_modules", 0) < 1):
+            raise RuntimeError("已有交付与源码或验收证据不符，请人工检查")
+        if self.workspace.hashes(source) != hashes:
+            raise RuntimeError("交付期间源文件发生变化")
+        return {"success": True, "status": "delivered", "project_id": source.name,
+                "release_id": target.name, "delivery_path": str(target), "reused": reused,
+                "source_sha256": fingerprint, "files": manifest["total_files"],
+                "bytes": manifest["total_bytes"]}
 
-        release_id = (
-            "release_"
-            + uuid.uuid4().hex[:12]
-        )
+    def canonical(self, source, hashes):
+        return self.project_dir(source) / f"release_{POLICY}_{self.workspace.fingerprint(hashes)}"
 
-        target = project_dir / release_id
+    def lookup(self, source, hashes):
+        target = self.canonical(source, hashes)
+        if not target.exists() and not target.is_symlink():
+            return None
+        return self._validate_release(target, source, hashes, reused=True)
 
-        staging = project_dir / (
-            ".staging_" + release_id
-        )
-
+    def deliver(self, project_path, repair_report, *, hashes=None, new_release=False):
+        self.storage.check_ready()
+        quality = repair_report.get("quality") or {}
+        if (not repair_report.get("success") or not quality.get("success")
+                or quality.get("status") != "passed"
+                or not all((quality.get(key) or {}).get("success") and quality[key].get("passed", 0) > 0
+                           for key in ("build", "tests"))):
+            raise RuntimeError("缺少通过的真实构建或测试报告")
+        source = Path(project_path).resolve()
+        if hashes is None:
+            hashes = self.workspace.hashes(source)
+        if not hashes or self.workspace.hashes(source) != hashes:
+            raise RuntimeError("项目为空或验收后源文件发生变化")
+        target = self.canonical(source, hashes)
+        if target.exists() or target.is_symlink():
+            if not new_release:
+                return self.lookup(source, hashes)
+            target = target.with_name(target.name + "_" + uuid.uuid4().hex[:12])
+        staging = target.parent / (".staging_" + uuid.uuid4().hex)
         staging.mkdir(exist_ok=False)
-
         try:
-
-            copied = self.workspace.copy_project(
-                source,
-                staging / "source",
-            )
-
-            if not copied["files"]:
-
-                raise RuntimeError("没有可交付源文件")
-
+            self.workspace.copy_project(source, staging / "source")
+            if self.workspace.hashes(staging / "source") != hashes:
+                raise RuntimeError("暂存区与验收源码不符")
+            fingerprint = self.workspace.fingerprint(hashes)
             reports = staging / "reports"
-
             reports.mkdir()
-
-            # 仅归档必要的验收摘要，
-            # 避免直接复制可能包含敏感信息的原始日志。
-            summary = {
-                "repair_status": repair_report["status"],
-                "repair_attempts": repair_report.get(
-                    "attempts", 0
-                ),
-                "quality_status": quality["status"],
-                "build_passed": True,
-                "tests_passed": True,
-                "build_modules": quality["build"].get(
-                    "passed", 0
-                ),
-                "test_modules": quality["tests"].get(
-                    "passed", 0
-                ),
-            }
-
+            # Only archive the verdict, never raw diagnostics or model data.
+            summary = {"repair_status": repair_report["status"],
+                       "repair_attempts": repair_report.get("attempts", 0),
+                       "source_sha256": fingerprint, "quality_status": quality["status"],
+                       "build_passed": True, "tests_passed": True,
+                       "build_modules": quality["build"]["passed"], "test_modules": quality["tests"]["passed"]}
             (reports / "repair_report.json").write_text(
-                json.dumps(
-                    summary,
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-
+                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             (staging / "DELIVERY.md").write_text(
-                "# AI Studio V4 Delivery\n\n"
-                f"项目编号：{project_id}\n\n"
-                f"交付版本：{release_id}\n\n"
-                "构建状态：通过\n\n"
-                "测试状态：通过\n\n"
-                "完整性检查：SHA256\n",
-                encoding="utf-8",
-            )
-
-            manifest = self.create_manifest(
-                staging
-            )
-
+                f"# AI Studio V4.1 Delivery\n\n项目编号：{source.name}\n\n交付版本：{target.name}\n\n"
+                f"构建状态：通过\n\n测试状态：通过\n\n源码 SHA256：{fingerprint}\n", encoding="utf-8")
+            manifest = self.create_manifest(staging)
+            manifest.update(policy=POLICY, project_id=source.name, release_id=target.name,
+                            source_sha256=fingerprint)
             (staging / "manifest.json").write_text(
-                json.dumps(
-                    manifest,
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             self.verify(staging)
-
             self.storage.check_ready()
-
+            if self.workspace.hashes(source) != hashes:
+                raise RuntimeError("交付期间源文件发生变化")
+            if target.exists() or target.is_symlink():
+                raise RuntimeError("交付目录已存在，禁止覆盖")
             staging.rename(target)
-
-            self.verify(target)
-
-            return {
-                "success": True,
-                "status": "delivered",
-                "project_id": project_id,
-                "release_id": release_id,
-                "delivery_path": str(target),
-                "files": manifest["total_files"],
-                "bytes": manifest["total_bytes"],
-            }
-
+            return self._validate_release(target, source, hashes, reused=False)
         finally:
-
             if staging.exists():
-
                 shutil.rmtree(staging)

@@ -55,7 +55,8 @@ BUILD_REGISTRY = {
         "command": ["npm", "run", "build"],
         "role": "backend",
         "timeout": 900,
-        "enabled": False,
+        "enabled": True,
+        "verification": "build",
     },
 
     "java_maven": {
@@ -68,7 +69,8 @@ BUILD_REGISTRY = {
         ],
         "role": "java_build",
         "timeout": 1200,
-        "enabled": False,
+        "enabled": True,
+        "verification": "build",
     },
 
     "java_gradle": {
@@ -76,11 +78,12 @@ BUILD_REGISTRY = {
             "gradle",
             "--offline",
             "--no-daemon",
-            "build",
+            "assemble",
         ],
         "role": "java_build",
         "timeout": 1200,
-        "enabled": False,
+        "enabled": True,
+        "verification": "build",
     },
 
     "rust": {
@@ -92,7 +95,8 @@ BUILD_REGISTRY = {
         ],
         "role": "java_build",
         "timeout": 1200,
-        "enabled": False,
+        "enabled": True,
+        "verification": "build",
     },
 
     "flutter": {
@@ -104,7 +108,8 @@ BUILD_REGISTRY = {
         ],
         "role": "java_build",
         "timeout": 1200,
-        "enabled": False,
+        "enabled": True,
+        "verification": "build",
     },
 }
 

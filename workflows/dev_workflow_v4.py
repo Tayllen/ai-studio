@@ -9,6 +9,8 @@ from langgraph.graph import END, START, StateGraph
 
 from core.v3.task_executor import TaskExecutor
 from core.v4.config import MAX_WORKERS
+from core.v4.acceptance import preflight
+from core.v4.integrity import check_outputs
 from core.v4.delivery_pipeline import DeliveryPipeline
 from core.v4.dependency_manager import validate_tasks
 from core.v4.model_limiter import LimitedModelRouter
@@ -40,12 +42,23 @@ def _checked_tasks(store, plan):
 def _run_graph(
     project_path, store, plan, requirement, *, deliver,
     router=None, max_workers=MAX_WORKERS, stage_callback=None, retry_failed=False,
+    accept_existing=False, new_release=False,
 ):
     if type(max_workers) is not int or not 1 <= max_workers <= MAX_WORKERS:
         raise ValueError("非法并发数量")
 
     tasks = _checked_tasks(store, plan)
+    reviewed, verified = {}, {}
+    conflict = check_outputs(store, tasks, review=reviewed if accept_existing else None)
+    if conflict:
+        print("文件完整性检查未通过，受影响任务:", conflict["affected_tasks"], flush=True)
+        return conflict
     if deliver:
+        readiness = preflight(plan)
+        can_reuse = not (new_release or accept_existing) and all(t["status"] == "completed" for t in tasks)
+        if readiness["blockers"] and not can_reuse:
+            return {"success": False, "status": "environment_unavailable", "acceptance": readiness}
+
         # 只有已校验且持有项目锁的完整运行才能恢复状态。仅生成源码时沿用调用方状态。
         store.recover_interrupted()
         if retry_failed:
@@ -71,7 +84,7 @@ def _run_graph(
         print(f"[LangGraph] {task_id} {task['role']}", flush=True)
         try:
             # TaskExecutor 内部负责原子领取及写回，不能在图中再领取一次。
-            executor = TaskExecutor(project_path, store, router=router)
+            executor = TaskExecutor(project_path, store, router=router, create_only=True)
             success = executor.execute(task, plan, requirement)
         except Exception as error:
             store.set_status(task_id, "failed", error=str(error))
@@ -82,6 +95,10 @@ def _run_graph(
 
     def summarize(state: ProjectState):
         store.mark_blocked_tasks()
+        complete = [t for t in store.get_tasks() if t["status"] == "completed"]
+        conflict = check_outputs(store, complete, approved=reviewed, verified=verified)
+        if conflict:
+            return {"report": conflict}
         summary = store.summary()
         print("最终任务状态:", summary, flush=True)
         generated = (
@@ -104,7 +121,21 @@ def _run_graph(
         if stage_callback is not None:
             stage_callback("verifying")
         print("[LangGraph] 进入质量验收与自动交付", flush=True)
-        return {"report": DeliveryPipeline().run(Path(project_path))}
+        pipeline = DeliveryPipeline(expected_outputs=verified)
+        options = {}
+        if new_release:
+            options["new_release"] = True
+        if accept_existing:
+            options["revalidate"] = True
+        if readiness["blockers"]:
+            options["blockers"] = readiness
+        report = pipeline.run(Path(project_path), **options)
+        if report["success"]:
+            approved = {**reviewed, **report.pop("repair_hashes", {})}
+            conflict = check_outputs(store, store.get_tasks(), approved=approved, save=True)
+            if conflict:
+                return {"report": conflict}
+        return {"report": report}
 
     graph = StateGraph(ProjectState)
     for task in tasks:
@@ -152,9 +183,11 @@ def run_workflow(
     )["success"]
 
 
-def run_project(root, plan, requirement, *, retry_failed=False, stage_callback=None):
+def run_project(root, plan, requirement, *, retry_failed=False, stage_callback=None,
+                accept_existing=False, new_release=False):
     """CLI 与 Worker 在持有项目执行锁、校验方案后调用。"""
     return _run_graph(
         root, TaskStore(root), plan, requirement, deliver=True,
         retry_failed=retry_failed, stage_callback=stage_callback,
+        accept_existing=accept_existing, new_release=new_release,
     )

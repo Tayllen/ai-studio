@@ -9,6 +9,16 @@ from core.v4.build_engine import BuildEngine
 from core.v4.test_engine import TestEngine
 
 
+def missing_environment(report):
+    if report.get("environment_unavailable"):
+        return True
+    # Both engines already classified failures. Build stores counts; tests store diagnoses.
+    types = set(report.get("error_counts", {}))
+    types.update((m.get("diagnosis") or {}).get("error_type")
+                 for m in report.get("modules", []) if m.get("status") == "failed")
+    return bool(types.intersection({"dependency_error", "version_error", "docker_error", "network_error"}))
+
+
 class QualityGate:
 
     def __init__(self):
@@ -46,7 +56,8 @@ class QualityGate:
 
         if not build["success"]:
 
-            report["status"] = "build_failed"
+            report["status"] = ("environment_unavailable" if missing_environment(build)
+                                else "build_failed")
 
             return self.save(report, started)
 
@@ -61,11 +72,12 @@ class QualityGate:
 
         if not tests["success"]:
 
-            report["status"] = (
-                "test_failed"
-                if tests["failed"]
-                else "verification_incomplete"
-            )
+            if missing_environment(tests):
+                report["status"] = "environment_unavailable"
+            elif any(tests.get("counts", {}).get(s) for s in ("no_tests", "unverified", "unsupported")):
+                report["status"] = "verification_incomplete"
+            else:
+                report["status"] = "test_failed" if tests["failed"] else "verification_incomplete"
 
             return self.save(report, started)
 

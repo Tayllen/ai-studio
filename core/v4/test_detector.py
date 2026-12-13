@@ -33,17 +33,20 @@ class TestDetector:
                 "*_test.php",
                 "test_*.php",
             ],
+            "static_web": ["test*.py"],
+            "rust": ["tests/*.rs", "src/**/*.rs"],
             "nodejs": [
+                "*.test.mjs", "*.test.cjs", "*.test.tsx", "*.spec.tsx", "*.test.jsx", "*.spec.jsx",
                 "*.test.js",
                 "*.test.ts",
                 "*.spec.js",
                 "*.spec.ts",
             ],
             "java_maven": [
-                "*Test.java",
+                "*Test.java", "*Tests.java", "*Test.kt", "*Tests.kt",
             ],
             "java_gradle": [
-                "*Test.java",
+                "*Test.java", "*Tests.java", "*Test.kt", "*Tests.kt",
             ],
             "flutter": [
                 "*_test.dart",

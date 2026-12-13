@@ -46,7 +46,8 @@ class PythonPackageDownloader:
             self.cache_root / ".download.lock"
         )
 
-    def read_requirements(self, path):
+    @staticmethod
+    def read_requirements(path):
 
         path = Path(path)
 
@@ -82,7 +83,8 @@ class PythonPackageDownloader:
 
         return packages
 
-    def sha256(self, path):
+    @staticmethod
+    def sha256(path):
 
         digest = hashlib.sha256()
 
@@ -96,14 +98,15 @@ class PythonPackageDownloader:
 
         return digest.hexdigest()
 
-    def validate_cache(self, root):
+    @classmethod
+    def validate_cache(cls, root):
 
         if root.is_symlink():
             return False
 
         manifest = root / "manifest.json"
 
-        if not manifest.is_file():
+        if manifest.is_symlink() or not manifest.is_file():
             return False
 
         try:
@@ -113,6 +116,8 @@ class PythonPackageDownloader:
             )
 
             wheels = data["wheels"]
+            if not isinstance(wheels, dict) or not wheels:
+                return False
 
             for filename, digest in wheels.items():
 
@@ -130,7 +135,7 @@ class PythonPackageDownloader:
                 if not path.is_file():
                     return False
 
-                if self.sha256(path) != digest:
+                if cls.sha256(path) != digest:
                     return False
 
             actual = {
@@ -147,6 +152,19 @@ class PythonPackageDownloader:
             TypeError,
         ):
             return False
+
+    @staticmethod
+    def fingerprint(packages, image_id):
+        return hashlib.sha256(
+            json.dumps(
+                {
+                    "packages": packages,
+                    "image_id": image_id,
+                    "platform": "linux/amd64",
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
 
     def ensure(self, requirements_path):
 
@@ -167,17 +185,7 @@ class PythonPackageDownloader:
 
         image_id = image["id"]
 
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                {
-                    "packages": packages,
-                    "image_id": image_id,
-                    "platform": "linux/amd64",
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
-
+        fingerprint = self.fingerprint(packages, image_id)
         target = self.cache_root / fingerprint
 
         with self.lock_path.open("a+") as lock:

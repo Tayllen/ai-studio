@@ -23,6 +23,7 @@ class ProjectGraphTests(unittest.TestCase):
         workspace = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(development, "WORKSPACE", workspace))
         self.storage = self.enterContext(patch.object(workflow.StorageManager, "check_ready"))
+        self.preflight = self.enterContext(patch.object(workflow, "preflight", return_value={"blockers": {}}))
         self.pipeline = self.enterContext(patch.object(workflow, "DeliveryPipeline"))
         self.deliver = self.pipeline.return_value.run
         self.deliver.return_value = {"success": True, "status": "delivered"}
@@ -67,6 +68,14 @@ class ProjectGraphTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 4)
         self.assertEqual(self.store.summary(), {"completed": 4})
         self.deliver.assert_called_once_with(self.root)
+
+    def test_runtime_preflight_blocks_before_generation(self):
+        self.preflight.return_value = {"blockers": {"nodejs": "missing"}}
+        result = self.worker()
+        self.assertEqual(result["status"], "environment_unavailable")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.store.summary(), {"pending": 4})
+        self.pipeline.assert_not_called()
 
     def test_failure_blocks_descendants_not_siblings_and_worker_retries(self):
         self.fail_role = "designer"
@@ -140,6 +149,97 @@ class ProjectGraphTests(unittest.TestCase):
         self.assertEqual(self.store.summary(), {"pending": 4})
         self.pipeline.assert_not_called()
 
+    def test_missing_or_empty_output_stops_downstream_without_regenerating(self):
+        self.assertTrue(self.worker()["success"])
+        path = self.root / "design/ui.md"
+        path.unlink()
+        before = self.store.get_tasks()
+        for reason in ("missing", "empty"):
+            if reason == "empty":
+                path.write_text("  ")
+            result = self.worker()
+            self.assertEqual(result["status"], "integrity_failed")
+            self.assertEqual(result["issues"][0]["reason"], reason)
+            self.assertEqual(result["affected_tasks"], ["design", "test", "web"])
+            self.assertFalse(main_v4.execute_project(self.root, accept_existing=True))
+            self.assertEqual(before, self.store.get_tasks())
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.deliver.call_count, 1)
+
+    def test_manual_change_requires_review_and_passed_acceptance(self):
+        self.assertTrue(self.worker()["success"])
+        path = self.root / "backend/api.py"
+        path.write_text("# reviewed version\n")
+        before = self.store.get_tasks()
+        self.assertEqual(self.worker()["issues"][0]["reason"], "modified")
+        self.assertFalse(main_v4.execute_project(self.root, new_release=True))
+        self.deliver.return_value = {"success": False, "status": "quality_failed"}
+        self.assertFalse(main_v4.execute_project(self.root, accept_existing=True))
+        self.deliver.assert_called_with(self.root, revalidate=True)
+        self.assertEqual(self.store.get_tasks(), before)
+        self.deliver.return_value = {"success": True, "status": "delivered"}
+        self.assertTrue(main_v4.execute_project(self.root, accept_existing=True))
+        self.assertTrue(self.worker()["success"])
+        self.assertEqual(path.read_text(), "# reviewed version\n")
+        self.assertEqual(len(self.calls), 4)
+
+    def test_old_result_requires_review_and_invalid_json_is_blocked(self):
+        self.assertTrue(self.worker()["success"])
+        self.store.set_status("api", "completed", result='{"summary":"old"}')
+        self.assertEqual(self.worker()["issues"][0]["reason"], "legacy_no_hash")
+        self.assertTrue(main_v4.execute_project(self.root, accept_existing=True))
+        data = json.loads(next(t for t in self.store.get_tasks() if t["id"] == "api")["result"])
+        self.assertEqual(data["summary"], "old")
+        self.assertIn("backend/api.py", data["deliverable_sha256"])
+        self.store.set_status("api", "completed", result="[")
+        self.assertEqual(self.worker()["issues"][0]["reason"], "invalid_result")
+        self.assertFalse(main_v4.execute_project(self.root, accept_existing=True))
+
+    def test_pending_or_interrupted_target_is_not_owned(self):
+        path = self.root / "backend/api.py"
+        path.write_text("# manual")
+        self.assertTrue(self.store.claim_task("api"))
+        result = self.worker()
+        self.assertEqual(result["issues"][0]["reason"], "unowned_file")
+        self.assertFalse(main_v4.execute_project(self.root, accept_existing=True, retry_failed=True))
+        self.assertEqual(self.store.summary(), {"pending": 3, "running": 1})
+        self.assertEqual(path.read_text(), "# manual")
+        self.assertEqual(self.calls, [])
+        self.pipeline.assert_not_called()
+
+    def test_symlink_is_never_reviewable(self):
+        self.assertTrue(self.worker()["success"])
+        path = self.root / "backend/api.py"
+        path.unlink()
+        path.symlink_to(self.root / "design/ui.md")
+        self.assertEqual(self.worker()["issues"][0]["reason"], "unsafe_path")
+        self.assertFalse(main_v4.execute_project(self.root, accept_existing=True))
+        self.assertTrue(path.is_symlink())
+
+    def test_file_appearing_during_generation_is_not_overwritten(self):
+        path = self.root / "backend/api.py"
+        def race(role, prompt):
+            if role == "backend":
+                path.write_text("# user data")
+            return self.reply(role, prompt)
+        with patch.object(workflow.LimitedModelRouter, "invoke", side_effect=race):
+            self.assertFalse(self.worker()["success"])
+        self.assertEqual(path.read_text(), "# user data")
+        self.assertEqual(self.worker()["issues"][0]["reason"], "unowned_file")
+        self.pipeline.assert_not_called()
+
+    def test_review_does_not_approve_another_edit_during_delivery(self):
+        self.assertTrue(self.worker()["success"])
+        path = self.root / "backend/api.py"
+        path.write_text("# review me")
+        def change(*args, **kwargs):
+            path.write_text("# second edit")
+            return {"success": True, "status": "delivered"}
+        before = self.store.get_tasks()
+        self.deliver.side_effect = change
+        self.assertFalse(main_v4.execute_project(self.root, accept_existing=True))
+        self.assertEqual(self.store.get_tasks(), before)
+
     def test_long_chain_exceeds_default_graph_step_limit(self):
         store = workflow.TaskStore(self.root.parent / "chain")
         tasks = []
@@ -153,7 +253,15 @@ class ProjectGraphTests(unittest.TestCase):
         def execute(executor, current, plan, requirement):
             if not executor.store.claim_task(current["id"]):
                 return False
-            executor.store.set_status(current["id"], "completed")
+            import hashlib
+            name = current["deliverables"][0]
+            path = executor.store.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"# generated\n")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            executor.store.set_status(current["id"], "completed", result=json.dumps({
+                "deliverable_sha256": {name: digest},
+            }))
             return True
 
         with patch.object(workflow.TaskExecutor, "execute", execute):

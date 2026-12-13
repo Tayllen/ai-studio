@@ -1,0 +1,54 @@
+# AI Studio V4.1 · 可靠性交付
+
+本地 WSL 单用户环境。`main_v4.py` 和 Dashboard Worker 使用同一条 LangGraph 主图：已审批计划 → SQLite 任务领取和依赖执行 → 文件复核 → 离线构建与测试 → 有限修复 → 交付。`main_v3.py` 是兼容入口，不提供 V4.1 的全部保护。安装依赖以 `pyproject.toml` / `uv.lock` 和 Dashboard 自己的依赖文件为准；当前要求 Python ≥ 3.13、项目 `.venv`、已配置的模型路由、Rootless Docker、D/E 挂载及磁盘余量。配置和限额见 `core/v4/config.py`。
+
+## 运行与恢复
+
+```sh
+.venv/bin/python main_v4.py --help
+.venv/bin/python main_v4.py                       # 新需求：会调用规划模型；人工审批后才开发
+.venv/bin/python main_v4.py --resume PROJECT_ID
+.venv/bin/python main_v4.py --resume PROJECT_ID --retry-failed
+.venv/bin/python main_v4.py --resume PROJECT_ID --accept-existing
+.venv/bin/python main_v4.py --resume PROJECT_ID --new-release
+```
+
+`PROJECT_ID` 为 `workspace/` 下的项目目录名。CLI 只在指定 `--retry-failed` 时重试失败/阻塞任务，Worker 仍沿用已审批队列的重试规则。正常开发、重试及可修复的代码失败可能调用模型。离线指构建/测试容器禁网，不是说规划与开发不使用模型。
+
+- `integrity_failed`：查看 `issues` 和 `affected_tasks`（包括传递下游）。任务的 `result.deliverable_sha256` 基于文件原始字节。优先从可信备份恢复。不要删除任务库来绕过检查。
+- `--accept-existing` 仅用于逐一审核过的**已完成**文件，包括旧项目无哈希记录。只接受本次检查到的精确内容，强制重验，通过后才更新基线；不会强制重复发布。缺失、空文件、链接、损坏的记录不能直接确认。未完成任务如有残留文件，先手工备份并移出目标路径再恢复。
+- `environment_unavailable`：检查 `acceptance.blockers`、构建/测试报告中的镜像、依赖清单及本地缓存。`verification_incomplete`：补充可执行测试或可解析的测试结果。两者都不应靠 AI 改业务代码解决。普通代码失败可进入修复，改后再次构建、测试；回滚发现外部变更会保留现场。断电时不保证跨文件和 SQLite 的原子事务，恢复检查会拦住不一致的内容。
+- 默认依据项目 ID、验收策略命名空间 `v41`、可交付相对路径及文件 SHA256 的稳定指纹识别同一版本。包括 `docs/`、源码、依赖清单及测试；忽略任务库、运行锁、日志、常见凭据、依赖及构建缓存和链接，完整清单见 `WorkspaceManager`。不要把密钥写入源码或需求文档。
+- 普通恢复先验证任务文件，再校验已交付清单、源文件指纹与验收摘要；验证成功可在缺少镜像时复用，不再构建、修复或另建版本。损坏的同指纹版本会阻断，先保留现场并手工检查；不要覆盖历史产物。旧 V4 随机版本保留，不当作可复用证据。首次通过后建立 `release_v41_<指纹>`；`--new-release` 强制重验，同指纹已存在时另建带随机后缀的版本，普通恢复仍指向标准版本。更换工具链后若要重新验收，请显式重发。
+- 产物位于 `/mnt/e/AI-Agent/artifacts/<项目>/release_*/`，含 `source/`、`reports/repair_report.json`、`manifest.json` 及 `DELIVERY.md`。这是**源代码交付**，不是生产部署或原生安装包。SHA256 用于检测不一致，不是对抗可重写全部文件者的数字签名。常驻 Worker 需另行获准并在空闲时重启才能加载新代码。
+
+## 验收环境
+
+```sh
+.venv/bin/python -B -c 'from core.v4.acceptance import inventory; print(inventory())'
+```
+
+规划时提供本机镜像信息，审批后重新检查。`installed` 只表示本地镜像和规则可用，不证明项目依赖或测试可通过。主流程不自动下载镜像和包，不放开容器网络。没有可执行测试、全跳过或无法识别测试证据不能交付。
+
+- Python：`compileall` 语法检查 + `unittest`。支持 `backend/requirements.txt` 配合 `tests/test_*.py` 从项目根导入 `backend`。依赖用 `name==version`；合并根目录、`backend/`、`tests/` 的直接固定依赖，匹配 Python 镜像 ID 和现有 wheel 清单，校验 SHA256 后在一次性虚拟环境 `pip --no-index` 安装、`pip check`。不自动支持动态依赖或仅提供 Poetry/uv 锁文件的环境。
+- 静态网页：HTML 存在性检查 + 独立的 Python unittest 文件合同，不代表浏览器渲染或交互验收。混合项目用 `tests/frontend/web/test_page.py` 测 `frontend/web/`，不能借用后端测试。
+- Go：`go build`、`go test -count=1 -v`，禁用在线模块与工具链下载。PHP：`php -l` 和实际运行 `tests/test_*.php` / `tests/*_test.php` 脚本，开启断言；脚本失败须以非零退出。两者当前按无需外网、无需额外下载的项目验收。
+- 已接入但需要另备工具链与依赖：Node.js/npm（build、test，TAP/Jest/Vitest 统计）、Maven（package、Surefire）、Gradle（assemble、test）、Rust（Cargo.lock、离线 build/test）、Flutter Web（预热本地镜像 `localhost/ai-studio/flutter-web:offline`、`pubspec.lock`、Web build/test）。不提供 Android、iOS 或 React Native 原生验收。不可仅凭规则已开启就宣称这些栈已实测通过。
+- 测试工程师在 `tests/<模块相对路径>/` 交付测试，例如 `tests/frontend/web/app.test.js`、`tests/backend/org/demo/AppTest.java`。单一匹配模块也支持平铺的 `tests/` 测试文件。只在沙箱副本中映射位置，不修改业务源码。测试框架需按对应目录发现这些文件。
+
+**离线包约定**：只使用可信维护者预置的缓存。Python 使用 `PythonPackageDownloader` 既有 `/mnt/e/AI-Agent/cache/python/<fingerprint>/manifest.json` 和 wheel 文件。其他支持的包由 `DependencyManager().inspect(module, language)` 给出 `cache_path` 和 `fingerprint`；在该目录提供 `manifest.json`（`fingerprint`、`image_id` 和 `files`，其中 `files` 为相对路径到 SHA256 的映射），数据放 `bundle/<相对路径>`。npm 用 `_cacache/`，Gradle 用 `caches/`，Maven 用本地仓库布局，Cargo 用 `registry/`、`git/`，Pub 用 `hosted/`、`hosted-hashes/` 或 `git/`。不允许越界路径、链接或不匹配的文件摘要。校验只证明内容与清单一致，不证明第三方依赖本身可信。此版本不自动生成这些非 Python 离线包。
+
+## 有边界的回归
+
+不要盲目收集整个历史测试目录，部分旧脚本会在导入时启动真实服务调用或写正式目录。以下命令使用临时项目，模型响应固定，不调用真实付费模型：
+
+```sh
+export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
+PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability
+.venv/bin/python -B -m dashboard.backend.tests.test_job_store
+.venv/bin/python -B -m tests.v4.test_project_detector
+# 仅在队列空闲且本机已有 Python、Alpine、Go、PHP 镜像和 requests==2.32.5 wheel 缓存时运行：
+AI_STUDIO_LOCAL_DOCKER=1 .venv/bin/python -B -m unittest -bv tests.v4.test_delivery_pipeline
+```
+
+Docker 集成用例默认跳过，显式启用后持执行锁，真实校验资源限制、构建、测试和临时交付，检查容器清理。测试只读取已安装镜像和缓存，不重启常驻服务。

@@ -83,6 +83,7 @@ class ProjectDetector:
     def detect(self):
 
         projects = []
+        owners = {}
 
         for path, files in self.walk():
 
@@ -111,9 +112,9 @@ class ProjectDetector:
                 })
 
                 detected = True
+                owners.setdefault(path, set()).add(language)
 
-            if detected:
-
+            if detected or path.is_relative_to(self.root / "tests"):
                 continue
 
             extensions = {
@@ -131,6 +132,17 @@ class ProjectDetector:
             for extension, language in fallback.items():
 
                 if extension in extensions:
+                    parents = {key for parent in path.parents for key in owners.get(parent, ())}
+                    if language in parents:
+                        continue
+                    if language == "static_web":
+                        # A Vue public/index.html or server template is not a standalone site.
+                        if parents.intersection({"nodejs", "flutter"}):
+                            continue
+                        parts = path.relative_to(self.root).parts
+                        if parents and not set(parts).intersection({"frontend", "web", "h5", "admin"}):
+                            continue
+                    owners.setdefault(path, set()).add(language)
 
                     projects.append({
                         "language": language,

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime
 
@@ -21,7 +22,7 @@ class TaskStore:
         return conn
 
     def init_db(self):
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
@@ -42,7 +43,7 @@ class TaskStore:
     def add_task(self, task):
         now = datetime.now().isoformat()
 
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             conn.execute("""
                 INSERT INTO tasks (
                     id, role, title, description,
@@ -62,7 +63,7 @@ class TaskStore:
             ))
 
     def get_tasks(self):
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM tasks ORDER BY rowid"
             ).fetchall()
@@ -99,7 +100,7 @@ class TaskStore:
         ]
 
     def claim_task(self, task_id):
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             cursor = conn.execute("""
                 UPDATE tasks
                 SET status = 'running',
@@ -129,7 +130,7 @@ class TaskStore:
         if status not in allowed:
             raise ValueError("无效任务状态")
 
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             conn.execute("""
                 UPDATE tasks
                 SET status = ?,
@@ -146,7 +147,7 @@ class TaskStore:
             ))
 
     def recover_interrupted(self):
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             conn.execute("""
                 UPDATE tasks
                 SET status = 'pending',
