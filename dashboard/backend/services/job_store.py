@@ -1,0 +1,478 @@
+import json
+import sqlite3
+import uuid
+
+from datetime import datetime
+from contextlib import contextmanager
+
+from dashboard.backend.settings import DASHBOARD_ROOT
+
+
+DB_PATH = DASHBOARD_ROOT / "runtime/jobs.db"
+
+from core.v4.system_config import load_config
+
+MAX_QUEUED_JOBS = load_config()["MAX_QUEUED_JOBS"]
+
+
+def now():
+
+    return datetime.now().astimezone().isoformat()
+
+
+class JobStore:
+
+    def __init__(self, db_path=None):
+
+        self.db_path = db_path or DB_PATH
+
+        self.db_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        self.init_db()
+
+    @contextmanager
+    def connect(self):
+
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=15,
+        )
+
+        conn.row_factory = sqlite3.Row
+
+        conn.execute("PRAGMA busy_timeout=15000")
+
+        try:
+
+            yield conn
+
+            conn.commit()
+
+        except BaseException:
+
+            conn.rollback()
+
+            raise
+
+        finally:
+
+            conn.close()
+
+    def init_db(self):
+
+        with self.connect() as conn:
+
+            conn.execute("PRAGMA journal_mode=WAL")
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    requirement TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    project_id TEXT,
+                    plan TEXT,
+                    result TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_jobs_status
+                ON jobs(status)
+            """)
+
+    def decode(self, row):
+
+        if row is None:
+            return None
+
+        data = dict(row)
+
+        for field in ("plan", "result"):
+
+            if data[field]:
+
+                data[field] = json.loads(data[field])
+
+        return data
+
+    def submit(self, title, requirement):
+
+        title = title.strip()
+
+        requirement = requirement.strip()
+
+        if not title or len(title) > 120:
+
+            raise ValueError("项目名称长度无效")
+
+        if not requirement or len(requirement) > 30000:
+
+            raise ValueError("项目需求长度无效")
+
+        job_id = "job_" + uuid.uuid4().hex[:16]
+
+        timestamp = now()
+
+        with self.connect() as conn:
+
+            conn.execute("BEGIN IMMEDIATE")
+
+            count = conn.execute("""
+                SELECT COUNT(*) FROM jobs
+                WHERE status IN (
+                    'queued',
+                    'awaiting_approval',
+                    'approved'
+                )
+            """).fetchone()[0]
+
+            if count >= MAX_QUEUED_JOBS:
+
+                raise RuntimeError("项目等待队列已满")
+
+            conn.execute("""
+                INSERT INTO jobs (
+                    id, title, requirement,
+                    status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                job_id,
+                title,
+                requirement,
+                "queued",
+                timestamp,
+                timestamp,
+            ))
+
+        return self.get(job_id)
+
+    def get(self, job_id):
+
+        with self.connect() as conn:
+
+            row = conn.execute("""
+                SELECT * FROM jobs
+                WHERE id = ?
+            """, (job_id,)).fetchone()
+
+            return self.decode(row)
+
+    def list(self):
+
+        with self.connect() as conn:
+
+            rows = conn.execute("""
+                SELECT
+                    id, title, status, project_id,
+                    created_at, updated_at
+                FROM jobs
+                ORDER BY created_at DESC
+                LIMIT 200
+            """).fetchall()
+
+            return [dict(row) for row in rows]
+
+    def claim_next(self):
+
+        with self.connect() as conn:
+
+            conn.execute("BEGIN IMMEDIATE")
+
+            active = conn.execute("""
+                SELECT COUNT(*) FROM jobs
+                WHERE status IN (
+                    'planning',
+                    'developing',
+                    'building',
+                    'testing',
+                    'repairing',
+                    'delivering', 'verifying'
+                )
+            """).fetchone()[0]
+
+            if active:
+
+                return None
+
+            row = conn.execute("""
+                SELECT * FROM jobs
+                WHERE status IN ('approved', 'queued')
+                ORDER BY
+                    CASE status
+                        WHEN 'approved' THEN 0
+                        ELSE 1
+                    END,
+                    created_at ASC
+                LIMIT 1
+            """).fetchone()
+
+            if row is None:
+
+                return None
+
+            status = (
+                "planning"
+                if row["status"] == "queued"
+                else "developing"
+            )
+
+            conn.execute("""
+                UPDATE jobs
+                SET status = ?, updated_at = ?
+                WHERE id = ?
+            """, (
+                status,
+                now(),
+                row["id"],
+            ))
+
+            updated = conn.execute("""
+                SELECT * FROM jobs WHERE id = ?
+            """, (row["id"],)).fetchone()
+
+            return self.decode(updated)
+
+    def save_plan(self, job_id, plan, project_id=None):
+
+        with self.connect() as conn:
+
+            cursor = conn.execute("""
+                UPDATE jobs
+                SET plan = ?,
+                    project_id = ?,
+                    status = 'awaiting_approval',
+                    updated_at = ?
+                WHERE id = ?
+                AND status = 'planning'
+            """, (
+                json.dumps(plan, ensure_ascii=False),
+                project_id,
+                now(),
+                job_id,
+            ))
+
+            if cursor.rowcount != 1:
+
+                raise RuntimeError("项目状态不允许保存方案")
+
+    def approve(self, job_id):
+
+        with self.connect() as conn:
+
+            cursor = conn.execute("""
+                UPDATE jobs
+                SET status = 'approved',
+                    updated_at = ?
+                WHERE id = ?
+                AND status = 'awaiting_approval'
+            """, (
+                now(),
+                job_id,
+            ))
+
+            return cursor.rowcount == 1
+
+    def cancel(self, job_id):
+
+        with self.connect() as conn:
+
+            cursor = conn.execute("""
+                UPDATE jobs
+                SET status = 'cancelled',
+                    updated_at = ?
+                WHERE id = ?
+                AND status IN (
+                    'queued',
+                    'awaiting_approval',
+                    'approved'
+                )
+            """, (
+                now(),
+                job_id,
+            ))
+
+            return cursor.rowcount == 1
+
+    def recover_interrupted(self):
+
+        with self.connect() as conn:
+
+            cursor = conn.execute("""
+                UPDATE jobs
+                SET status = 'interrupted',
+                    updated_at = ?
+                WHERE status IN (
+                    'planning',
+                    'developing',
+                    'building',
+                    'testing',
+                    'repairing',
+                    'delivering', 'verifying'
+                )
+            """, (now(),))
+
+            return cursor.rowcount
+
+    def finish(self, job_id, success, result=None, error=None):
+
+        status = "completed" if success else "failed"
+
+        with self.connect() as conn:
+
+            cursor = conn.execute("""
+                UPDATE jobs
+                SET status = ?,
+                    result = ?,
+                    error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                AND status IN (
+                    'planning',
+                    'developing',
+                    'building',
+                    'testing',
+                    'repairing',
+                    'delivering', 'verifying'
+                )
+            """, (
+                status,
+                json.dumps(
+                    result,
+                    ensure_ascii=False
+                ) if result is not None else None,
+                error,
+                now(),
+                job_id,
+            ))
+
+            if cursor.rowcount != 1:
+
+                raise RuntimeError("当前任务状态不允许结束")
+
+    def attach_project(self, job_id, project_id):
+
+        import re
+
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]+",
+            project_id,
+        ):
+
+            raise ValueError("非法项目编号")
+
+        with self.connect() as conn:
+
+            cursor = conn.execute("""
+                UPDATE jobs
+                SET project_id = ?,
+                    updated_at = ?
+                WHERE id = ?
+                AND status = 'developing'
+                AND (
+                    project_id IS NULL
+                    OR project_id = ?
+                )
+            """, (
+                project_id,
+                now(),
+                job_id,
+                project_id,
+            ))
+
+            if cursor.rowcount != 1:
+
+                raise RuntimeError("项目关联失败")
+
+    def retry(self, job_id):
+
+        with self.connect() as conn:
+
+            conn.execute("BEGIN IMMEDIATE")
+
+            count = conn.execute("""
+                SELECT COUNT(*) FROM jobs
+                WHERE status IN (
+                    'queued',
+                    'awaiting_approval',
+                    'approved'
+                )
+            """).fetchone()[0]
+
+            if count >= MAX_QUEUED_JOBS:
+
+                return False
+
+            row = conn.execute("""
+                SELECT status, plan
+                FROM jobs
+                WHERE id = ?
+            """, (job_id,)).fetchone()
+
+            if row is None:
+
+                return False
+
+            if row["status"] not in (
+                "failed",
+                "interrupted",
+            ):
+
+                return False
+
+            status = (
+                "approved"
+                if row["plan"]
+                else "queued"
+            )
+
+            cursor = conn.execute("""
+                UPDATE jobs
+                SET status = ?,
+                    error = NULL,
+                    result = NULL,
+                    updated_at = ?
+                WHERE id = ?
+            """, (
+                status,
+                now(),
+                job_id,
+            ))
+
+            return cursor.rowcount == 1
+
+
+    def set_stage(self, job_id, stage):
+
+        if stage not in ("developing", "verifying"):
+
+            raise ValueError("非法执行阶段")
+
+        with self.connect() as conn:
+
+            cursor = conn.execute("""
+                UPDATE jobs
+                SET status = ?,
+                    updated_at = ?
+                WHERE id = ?
+                AND status IN (
+                    'developing',
+                    'verifying'
+                )
+            """, (
+                stage,
+                now(),
+                job_id,
+            ))
+
+            if cursor.rowcount != 1:
+
+                raise RuntimeError("执行阶段更新失败")

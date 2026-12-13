@@ -1,0 +1,34 @@
+{
+  "manager": {
+    "provider": "codex",
+    "model": null
+  },
+  "designer": {
+    "provider": "codex",
+    "model": null
+  },
+  "frontend_app": {
+    "provider": "codex",
+    "model": null
+  },
+  "frontend_web": {
+    "provider": "codex",
+    "model": null
+  },
+  "frontend_h5": {
+    "provider": "codex",
+    "model": null
+  },
+  "frontend_admin": {
+    "provider": "codex",
+    "model": null
+  },
+  "backend": {
+    "provider": "codex",
+    "model": null
+  },
+  "tester": {
+    "provider": "openrouter",
+    "model": "openrouter/free"
+  }
+}

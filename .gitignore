@@ -1,0 +1,63 @@
+# Credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+auth.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime data
+logs/
+workspace/
+memory/
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Build artifacts
+dist/
+build/
+node_modules/
+target/
+coverage/
+
+# Temporary files
+*.tmp
+*.bak
+*.bak[0-9]*
+*.bak.*
+*.orig
+*.patch~
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# AI Studio Dashboard
+dashboard/.venv/
+dashboard/frontend/node_modules/
+dashboard/frontend/dist/
+dashboard/runtime/
+dashboard/**/__pycache__/
+*.db-journal
+*.pfx
+*.p12
+.npmrc
+.pypirc

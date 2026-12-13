@@ -1,0 +1,278 @@
+from core.v4.diagnostics_engine import DiagnosticsEngine
+import json
+import uuid
+import time
+
+from pathlib import Path
+from dataclasses import asdict
+
+from core.v4.config import ARCHIVE_LOG_DIR
+from core.v4.project_detector import ProjectDetector
+from core.v4.image_manager import ImageManager
+from core.v4.sandbox_executor import SandboxExecutor
+from core.v4.storage_manager import StorageManager
+from core.v4.workspace_manager import WorkspaceManager
+from core.v4.build_registry import get_build_config
+
+
+class BuildEngine:
+
+    def __init__(self):
+
+        self.images = ImageManager()
+
+        self.executor = SandboxExecutor()
+
+        self.storage = StorageManager()
+
+        self.workspace = WorkspaceManager()
+
+        self.log_root = (
+            ARCHIVE_LOG_DIR / "build"
+        )
+
+    def build_module(self, module):
+
+        started = time.monotonic()
+
+        language = module["language"]
+
+        source = Path(module["path"]).resolve()
+
+        config = get_build_config(language)
+
+        report = {
+            "language": language,
+            "source": str(source),
+            "relative_path": module["relative_path"],
+            "status": "pending",
+            "success": False,
+            "verification": config.get("verification"),
+        }
+
+        if not config["enabled"]:
+
+            report["status"] = "unsupported"
+
+            report["error"] = (
+                "该语言的完整构建环境尚未启用"
+            )
+
+            return report
+
+        try:
+
+            self.storage.check_ready()
+
+            # 当前 Go 构建仅支持无外部依赖，
+            # 或依赖已经由受控机制准备好的项目。
+            image = self.images.ensure(language)
+
+            task_id = (
+                "build-"
+                + language
+                + "-"
+                + uuid.uuid4().hex[:12]
+            )
+
+            workspace = (
+                self.executor.sandbox
+                .prepare_workspace(task_id)
+            )
+
+            copied = self.workspace.copy_project(
+                source,
+                workspace,
+            )
+
+            if not copied["files"]:
+                raise RuntimeError("构建工作区没有源文件")
+
+            command = config["command"]
+
+            # PHP lint：发现任何语法错误立即返回失败
+            if language == "php":
+
+                command = [
+                    "sh",
+                    "-c",
+                    """
+                    set -eu
+                    find . -type f -name '*.php' \
+                      -exec sh -c '
+                        for file do
+                          php -l "$file" || exit 1
+                        done
+                      ' sh {} +
+                    """,
+                ]
+
+            # 禁止 Go 自动下载工具链或模块
+            if language == "go":
+
+                command = [
+                    "env",
+                    "GOTOOLCHAIN=local",
+                    "GOTMPDIR=/workspace",
+                    "GOPROXY=off",
+                    "GOSUMDB=off",
+                    "GOCACHE=/workspace/.go-cache",
+                    "GOMODCACHE=/workspace/.go-mod-cache",
+                    *command,
+                ]
+
+            result = self.executor.execute(
+                task_id=task_id,
+                image=image["image"],
+                command=command,
+                role=config["role"],
+                timeout=config["timeout"],
+            )
+
+            report.update({
+                "task_id": task_id,
+                "workspace": str(workspace),
+                "copied": copied,
+                "image_id": image["id"],
+                "command": command,
+                "status": (
+                    "passed"
+                    if result.success
+                    else "failed"
+                ),
+                "success": result.success,
+                "result": asdict(result),
+            })
+
+        except Exception as error:
+
+            report["status"] = "failed"
+
+            report["error"] = str(error)
+
+        report["duration"] = round(
+            time.monotonic() - started,
+            3,
+        )
+
+        return report
+
+    def build_project(self, project_path):
+
+        self.storage.check_ready()
+
+        root = Path(project_path).resolve()
+
+        modules = ProjectDetector(root).detect()
+
+        reports = []
+
+        for module in modules:
+
+            print(
+                "[构建模块]",
+                module["language"],
+                module["relative_path"],
+                flush=True,
+            )
+
+            report = self.build_module(module)
+
+            reports.append(report)
+
+            print(
+                "[构建结果]",
+                report["status"],
+                flush=True,
+            )
+
+        report = {
+            "project": str(root),
+            "total": len(reports),
+            "passed": sum(
+                item["status"] == "passed"
+                for item in reports
+            ),
+            "failed": sum(
+                item["status"] == "failed"
+                for item in reports
+            ),
+            "unsupported": sum(
+                item["status"] == "unsupported"
+                for item in reports
+            ),
+            "success": bool(reports) and all(
+                item["success"]
+                for item in reports
+            ),
+            "modules": reports,
+        }
+
+        self.log_root.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        log_path = self.log_root / (
+            "build-"
+            + uuid.uuid4().hex[:12]
+            + ".json"
+        )
+
+        report["report_path"] = str(log_path)
+
+        diagnostics = DiagnosticsEngine()
+
+        diagnosis = diagnostics.analyze_build(report)
+
+        diagnostic_path = diagnostics.save(diagnosis)
+
+        report["diagnostics_path"] = str(diagnostic_path)
+
+        report["repairable_modules"] = diagnosis[
+            "repairable_modules"
+        ]
+
+        report["error_counts"] = diagnosis[
+            "error_counts"
+        ]
+
+        log_path.write_text(
+            json.dumps(
+                report,
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        return report
+
+
+if __name__ == "__main__":
+
+    import argparse
+
+    from core.v4.process_lock import execution_lock
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("project")
+
+    args = parser.parse_args()
+
+    with execution_lock():
+
+        report = BuildEngine().build_project(
+            args.project
+        )
+
+        print(json.dumps(
+            report,
+            ensure_ascii=False,
+            indent=2,
+        ))
+
+    raise SystemExit(
+        0 if report["success"] else 1
+    )

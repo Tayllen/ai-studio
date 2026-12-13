@@ -1,0 +1,46 @@
+{
+  "app": {
+    "name": "移动端APP",
+    "frameworks": ["Flutter", "React Native"],
+    "default": "Flutter",
+    "directory": "frontend/app",
+    "platforms": ["Android", "iOS"]
+  },
+  "web": {
+    "name": "Web网站",
+    "frameworks": ["Vue", "React", "Next.js"],
+    "default": "Vue",
+    "directory": "frontend/web"
+  },
+  "h5": {
+    "name": "H5移动网页",
+    "frameworks": ["HTML", "Vue", "React"],
+    "default": "HTML",
+    "directory": "frontend/h5"
+  },
+  "admin": {
+    "name": "后台管理系统",
+    "frameworks": ["Vue", "React"],
+    "default": "Vue",
+    "directory": "frontend/admin"
+  },
+  "backend": {
+    "frameworks": [
+      "FastAPI",
+      "Golang",
+      "Spring Boot",
+      "Node.js",
+      "PHP"
+    ],
+    "default": "FastAPI",
+    "directory": "backend"
+  },
+  "database": {
+    "engines": [
+      "SQLite",
+      "MySQL",
+      "PostgreSQL"
+    ],
+    "default": "SQLite"
+  }
+}

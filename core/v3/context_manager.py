@@ -1,0 +1,154 @@
+import json
+from pathlib import Path
+
+from core.v3.validator import safe_path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class ContextManager:
+
+    def __init__(self, project_path, store):
+
+        self.root = Path(project_path)
+        self.store = store
+
+        self.max_context_chars = 40000
+        self.max_file_chars = 12000
+
+    def build(self, task, plan, requirement):
+
+        sections = []
+
+        role = task["role"]
+
+        base_role = (
+            "frontend"
+            if role.startswith("frontend_")
+            else role
+        )
+
+        prompt_path = ROOT / "prompts" / (
+            base_role + ".md"
+        )
+
+        if prompt_path.is_file():
+
+            sections.append(
+                prompt_path.read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        sections.append(
+            "用户需求：\n" + requirement
+        )
+
+        project_config = {
+            key: value
+            for key, value in plan.items()
+            if key != "tasks"
+        }
+
+        sections.append(
+            "项目配置：\n"
+            + json.dumps(
+                project_config,
+                ensure_ascii=False,
+                indent=2
+            )
+        )
+
+        sections.append(
+            "当前任务：\n"
+            + json.dumps(
+                task,
+                ensure_ascii=False,
+                indent=2
+            )
+        )
+
+        tasks = {
+            t["id"]: t
+            for t in self.store.get_tasks()
+        }
+
+        visited = set()
+        dependency_ids = []
+
+        def visit(task_id):
+
+            if task_id in visited:
+                return
+
+            visited.add(task_id)
+
+            dependency = tasks.get(task_id)
+
+            if not dependency:
+                return
+
+            dependency_ids.append(task_id)
+
+            for dep in dependency["dependencies"]:
+                visit(dep)
+
+        for task_id in task["dependencies"]:
+            visit(task_id)
+
+        files = list(task["deliverables"])
+
+        for task_id in dependency_ids:
+
+            files.extend(
+                tasks[task_id]["deliverables"]
+            )
+
+        used = 0
+
+        for filename in dict.fromkeys(files):
+
+            path = safe_path(
+                self.root,
+                filename
+            )
+
+            if not path.is_file():
+                continue
+
+            with path.open(
+                encoding="utf-8"
+            ) as f:
+                content = f.read(
+                    self.max_file_chars + 1
+                )
+
+            truncated = (
+                len(content) > self.max_file_chars
+            )
+
+            content = content[:self.max_file_chars]
+
+            if truncated:
+                content += "\n[文件内容已截断]"
+
+            block = (
+                f"\n文件：{filename}\n"
+                + content
+            )
+
+            if used + len(block) > self.max_context_chars:
+                sections.append(
+                    "部分依赖文件因上下文预算未加载"
+                )
+                break
+
+            sections.append(block)
+            used += len(block)
+
+        print(
+            f"[上下文] 依赖文件字符数：{used}",
+            flush=True
+        )
+
+        return "\n\n".join(sections)

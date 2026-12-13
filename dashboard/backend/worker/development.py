@@ -1,0 +1,233 @@
+import json
+import os
+import re
+import uuid
+
+from pathlib import Path
+
+from agents.manager.planning import ManagerPlanner
+
+from core.v4.task_store import TaskStore
+from core.v4.dependency_manager import validate_tasks
+from core.v4.storage_manager import StorageManager
+from core.v4.process_lock import execution_lock
+
+from workflows.dev_workflow_v4 import run_project
+
+
+ROOT = Path(__file__).resolve().parents[3]
+
+WORKSPACE = ROOT / "workspace"
+
+MAX_PLAN_TASKS = 100
+
+
+class DevelopmentAdapter:
+
+    def validate_plan(self, plan):
+
+        ManagerPlanner().validate(plan)
+
+        validate_tasks(plan["tasks"])
+
+        if len(plan["tasks"]) > MAX_PLAN_TASKS:
+
+            raise ValueError(
+                "开发方案任务数量超过100个"
+            )
+
+        return plan
+
+    def plan(self, requirement):
+
+        StorageManager().check_ready()
+
+        print(
+            "[Manager] 开始分析需求",
+            flush=True,
+        )
+
+        planner = ManagerPlanner()
+
+        plan = planner.plan(requirement)
+
+        self.validate_plan(plan)
+
+        print(
+            "[Manager] 开发方案生成完成",
+            flush=True,
+        )
+
+        return plan
+
+    def write_json(self, path, data):
+
+        temporary = path.with_name(
+            path.name + "." + uuid.uuid4().hex + ".tmp"
+        )
+
+        try:
+
+            temporary.write_text(
+                json.dumps(
+                    data,
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            os.replace(temporary, path)
+
+        finally:
+
+            temporary.unlink(missing_ok=True)
+
+    def initialize_project(self, job):
+
+        plan = self.validate_plan(job["plan"])
+
+        job_id = job["id"]
+
+        if not re.fullmatch(
+            r"job_[a-f0-9]{16}",
+            job_id,
+        ):
+
+            raise ValueError("非法开发任务编号")
+
+        # 每个网页任务固定对应一个项目目录，
+        # 防止恢复任务时重复创建项目。
+        project_id = job["project_id"] or job_id
+
+        if project_id != job_id:
+
+            raise ValueError("项目与任务编号不一致")
+
+        root = WORKSPACE / project_id
+
+        if root.is_symlink():
+
+            raise PermissionError("非法项目目录")
+
+        if root.resolve().parent != WORKSPACE.resolve():
+
+            raise PermissionError("项目目录越权")
+
+        if not root.exists():
+
+            root.mkdir(mode=0o700)
+
+        for folder in (
+            "docs",
+            "design",
+            "frontend",
+            "backend",
+            "tests",
+            "logs",
+        ):
+
+            path = root / folder
+
+            if path.is_symlink():
+                raise PermissionError("非法项目子目录")
+
+            path.mkdir(exist_ok=True)
+
+        plan_path = root / "docs/project_v3.json"
+
+        requirement_path = root / "docs/requirements.md"
+
+        if plan_path.is_symlink() or requirement_path.is_symlink():
+
+            raise PermissionError("非法项目配置文件")
+
+        if plan_path.exists():
+
+            existing = json.loads(
+                plan_path.read_text(encoding="utf-8")
+            )
+
+            if existing != plan:
+
+                raise RuntimeError(
+                    "项目方案与已审批方案不一致"
+                )
+
+        else:
+
+            self.write_json(plan_path, plan)
+
+        if requirement_path.exists():
+
+            if requirement_path.read_text(
+                encoding="utf-8"
+            ) != job["requirement"]:
+
+                raise RuntimeError(
+                    "项目需求与已审批需求不一致"
+                )
+
+        else:
+
+            requirement_path.write_text(
+                job["requirement"],
+                encoding="utf-8",
+            )
+
+        if (root / "tasks.db").is_symlink():
+
+            raise PermissionError("非法任务数据库")
+
+        store = TaskStore(root)
+
+        existing_ids = {
+            task["id"]
+            for task in store.get_tasks()
+        }
+
+        expected_ids = {
+            task["id"]
+            for task in plan["tasks"]
+        }
+
+        if not existing_ids <= expected_ids:
+
+            raise RuntimeError(
+                "任务数据库包含未审批任务"
+            )
+
+        for task in plan["tasks"]:
+
+            if task["id"] not in existing_ids:
+
+                store.add_task(task)
+
+        print(
+            "[Project] 工作区:",
+            root,
+            flush=True,
+        )
+
+        return root
+
+    def execute(self, job, root, stage_callback):
+
+        with execution_lock(root / ".v3.lock"):
+
+            StorageManager().check_ready()
+
+            plan = self.validate_plan(job["plan"])
+
+            result = run_project(
+                root,
+                plan,
+                job["requirement"],
+                retry_failed=True,
+                stage_callback=stage_callback,
+            )
+
+            return {
+                **result,
+                "project_id": root.name,
+            }

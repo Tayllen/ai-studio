@@ -1,0 +1,136 @@
+import json
+import uuid
+import time
+
+from pathlib import Path
+
+from core.v4.config import ARCHIVE_LOG_DIR
+from core.v4.build_engine import BuildEngine
+from core.v4.test_engine import TestEngine
+
+
+class QualityGate:
+
+    def __init__(self):
+
+        self.builder = BuildEngine()
+
+        self.tester = TestEngine()
+
+        self.log_root = (
+            ARCHIVE_LOG_DIR / "quality"
+        )
+
+    def run(self, project_path):
+
+        started = time.monotonic()
+
+        root = Path(project_path).resolve()
+
+        report = {
+            "project": str(root),
+            "success": False,
+            "status": "pending",
+            "build": None,
+            "tests": None,
+        }
+
+        print(
+            "\n===== 第一阶段：真实编译 =====",
+            flush=True,
+        )
+
+        build = self.builder.build_project(root)
+
+        report["build"] = build
+
+        if not build["success"]:
+
+            report["status"] = "build_failed"
+
+            return self.save(report, started)
+
+        print(
+            "\n===== 第二阶段：真实测试 =====",
+            flush=True,
+        )
+
+        tests = self.tester.test_project(root)
+
+        report["tests"] = tests
+
+        if not tests["success"]:
+
+            report["status"] = (
+                "test_failed"
+                if tests["failed"]
+                else "verification_incomplete"
+            )
+
+            return self.save(report, started)
+
+        report["status"] = "passed"
+
+        report["success"] = True
+
+        return self.save(report, started)
+
+    def save(self, report, started):
+
+        self.log_root.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        path = self.log_root / (
+            "quality-"
+            + uuid.uuid4().hex[:12]
+            + ".json"
+        )
+
+        report["duration"] = round(
+            time.monotonic() - started,
+            3,
+        )
+
+        report["report_path"] = str(path)
+
+        path.write_text(
+            json.dumps(
+                report,
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        return report
+
+
+if __name__ == "__main__":
+
+    import argparse
+
+    from core.v4.process_lock import execution_lock
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("project")
+
+    args = parser.parse_args()
+
+    with execution_lock():
+
+        report = QualityGate().run(
+            args.project
+        )
+
+        print(json.dumps(
+            report,
+            ensure_ascii=False,
+            indent=2,
+        ))
+
+    raise SystemExit(
+        0 if report["success"] else 1
+    )
