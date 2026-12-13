@@ -56,6 +56,19 @@ let stopped = false
 let lastProject = ''
 let topology = ''
 
+const stages: Record<string, string> = {
+  approved: '等待开发', completed: '已完成', failed: '失败', pause_requested: '正在暂停', cancel_requested: '正在取消',
+  running: '运行中', developing: '开发中', verifying: '验收中', building: '构建中', testing: '测试中',
+  repairing: '修复中', delivering: '交付中', delivered: '已交付', paused: '已暂停', cancelled: '已取消',
+  interrupted: '已中断', integrity_failed: '完整性检查失败', environment_unavailable: '环境未就绪',
+  generation_failed: '生成失败', verification_incomplete: '测试证据不足', quality_failed: '验收失败',
+  pipeline_failed: '交付失败', pause: '等待暂停', cancel: '等待取消'
+}
+function currentStage(run: any) {
+  const key = run.job_status || run.request || (run.status === 'running' ? run.stage : run.status)
+  return stages[key] || key
+}
+
 function openTask(event: NodeMouseEvent) {
   selectedTask.value = event.node.data
 }
@@ -97,10 +110,11 @@ async function loadProject() {
 
     if (selected.value !== id || stopped) return
 
-    tasks.value = detail.tasks
+    const timings = new Map<string, any>((life.workflow?.nodes || []).map((n: any) => [n.id, n]))
+    tasks.value = detail.tasks.map((t: any) => ({ ...t, ...timings.get(t.id) }))
     lifecycle.value = life
 
-    const graph = layoutTasks(detail.tasks)
+    const graph = layoutTasks(tasks.value)
 
     const signature = JSON.stringify(
       detail.tasks.map((task: any) => [
@@ -135,7 +149,7 @@ async function loadProject() {
 
     if (selectedTask.value) {
 
-      selectedTask.value = detail.tasks.find(
+      selectedTask.value = tasks.value.find(
         (task: any) => task.id === selectedTask.value.id
       ) || null
     }
@@ -247,6 +261,18 @@ onUnmounted(() => {
 
       </el-select>
 
+      <div v-if="lifecycle?.workflow" class="workflow-overview">
+        <el-tag>{{ currentStage(lifecycle.workflow) }}</el-tag>
+        <span>{{ lifecycle.workflow.completed }}/{{ lifecycle.workflow.total }} 个节点完成</span>
+        <small>Thread · {{ lifecycle.workflow.thread }}</small>
+        <details v-if="lifecycle.workflow.checkpoints.length">
+          <summary>最近检查点</summary>
+          <p v-for="cp in lifecycle.workflow.checkpoints" :key="cp.cid">
+            {{ new Date(cp.at_ms).toLocaleString() }} · 步骤 {{ cp.step }} · {{ cp.cid }}
+          </p>
+        </details>
+      </div>
+
       <div class="legend">
 
         <span style="color:#35d6ac">● 已完成</span>
@@ -317,6 +343,9 @@ onUnmounted(() => {
       </p>
 
       <p>尝试次数：{{ selectedTask.attempts }}</p>
+      <p v-if="selectedTask.elapsed_ms != null">
+        就绪等待：{{ selectedTask.wait_ms ?? 0 }} ms · 执行耗时：{{ selectedTask.elapsed_ms }} ms
+      </p>
 
       <p>
         依赖任务：
@@ -387,6 +416,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.workflow-overview { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin-top:16px; overflow-wrap:anywhere; }
+.workflow-overview summary { cursor:pointer; color:#84b7ff; }
+.workflow-overview details { font-size:13px; }
 
 .workflow-header {
   display:flex;

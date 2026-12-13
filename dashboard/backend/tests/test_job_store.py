@@ -57,9 +57,18 @@ with TemporaryDirectory() as directory:
 
     assert claimed["status"] == "developing"
 
+    assert store.pause(first["id"])
+    assert store.claim_next() is None
+    assert store.set_stage(first["id"], "testing") == "pause"
+    store.finish(first["id"], success=False)
+    assert store.get(first["id"])["status"] == "paused"
+    assert store.resume(first["id"])
+    assert store.claim_next()["id"] == first["id"]
+    store.set_stage(first["id"], "delivering")
     assert not store.cancel(first["id"])
+    assert not store.pause(first["id"])
 
-    print("[PASS] 运行中任务保护")
+    print("[PASS] 运行中暂停、恢复及交付提交保护")
 
     assert store.recover_interrupted() == 1
 

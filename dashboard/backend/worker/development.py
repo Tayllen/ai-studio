@@ -210,7 +210,7 @@ class DevelopmentAdapter:
 
         return root
 
-    def execute(self, job, root, stage_callback):
+    def execute(self, job, root, stage_callback=None, *, control=None):
 
         with execution_lock(root / ".v3.lock"):
 
@@ -224,6 +224,7 @@ class DevelopmentAdapter:
                 job["requirement"],
                 retry_failed=True,
                 stage_callback=stage_callback,
+                control=control,
             )
 
             return {

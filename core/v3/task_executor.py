@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from providers.model_router import ModelRouter
+from core.v4.run_control import StopWorkflow
 
 from core.v3.context_manager import ContextManager
 
@@ -366,6 +367,11 @@ class TaskExecutor:
             )
 
             return True
+
+        except StopWorkflow:
+            # A request arrived while waiting for a model slot, before invoking it.
+            self.store.set_status(task_id, "pending")
+            raise
 
         except Exception as e:
 

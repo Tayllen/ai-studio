@@ -57,6 +57,7 @@ defineProps<{
       </span>
 
       <small>
+        <span v-if="data.elapsed_ms != null">{{ (data.elapsed_ms / 1000).toFixed(1) }} s · </span>
         尝试 {{ data.attempts }} 次
       </small>
 

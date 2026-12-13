@@ -9,6 +9,7 @@ from core.v4.storage_manager import StorageManager
 from core.v4.repair_engine import RepairEngine
 from core.v4.artifact_manager import ArtifactManager
 from core.v4.process_lock import execution_lock
+from core.v4.run_control import StopWorkflow, boundary
 
 
 class DeliveryPipeline:
@@ -63,6 +64,7 @@ class DeliveryPipeline:
         if not (new_release or revalidate):
             cached = self.artifacts.lookup(root, before)
             if cached is not None:
+                boundary("delivering", "reuse")
                 report.update(delivery=cached, success=True, status="delivered", reused=True)
                 return
         if blockers:
@@ -72,7 +74,9 @@ class DeliveryPipeline:
         print("\n===== 自动质量验收及AI修复 =====", flush=True)
         if self.repair is None:
             self.repair = RepairEngine()
+        boundary()
         repair = self.repair.run(root)
+        boundary()
         report.update(repair_report=repair.get("report_path"), repair_status=repair["status"])
         if not repair["success"]:
             status = repair["status"]
@@ -87,6 +91,7 @@ class DeliveryPipeline:
         if self.artifacts.workspace.hashes(root) != expected:
             raise RuntimeError("验收期间源文件被修改，拒绝发布")
         print("\n===== 自动项目交付 =====", flush=True)
+        boundary("delivering", "publish")
         delivery = self.artifacts.deliver(root, repair, hashes=expected, new_release=new_release)
         report.update(delivery=delivery, success=True, status="delivered", reused=delivery["reused"],
                       repair_hashes=changed)
@@ -104,6 +109,8 @@ class DeliveryPipeline:
                 self._execute(root, report, new_release=new_release,
                               revalidate=revalidate, blockers=blockers)
 
+        except StopWorkflow:
+            raise
         except Exception as error:
 
             report["status"] = "pipeline_failed"

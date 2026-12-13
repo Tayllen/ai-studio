@@ -13,6 +13,7 @@ from core.v4.project_detector import ProjectDetector
 from core.v4.sandbox_executor import SandboxExecutor
 from core.v4.workspace_manager import WorkspaceManager
 from core.v4.storage_manager import StorageManager
+from core.v4.run_control import boundary
 from core.v4.diagnostics_engine import DiagnosticsEngine
 
 from core.v4.test_registry import get_test_config
@@ -246,6 +247,7 @@ class TestEngine:
         reports = []
 
         for module in modules:
+            boundary('testing', 'test:' + module['language'] + ':' + module['relative_path'])
 
             print(
                 "[测试模块]",
@@ -257,6 +259,7 @@ class TestEngine:
             report = self.test_module(module)
 
             reports.append(report)
+            boundary()
 
             print(
                 "[测试结果]",

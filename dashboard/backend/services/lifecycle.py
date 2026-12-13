@@ -1,7 +1,11 @@
 import json
 import re
-
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+
+from core.v4.run_control import snapshot
+from dashboard.backend.services.job_store import DB_PATH
 
 from dashboard.backend.settings import (
     WORKSPACE_DIR,
@@ -123,6 +127,18 @@ def delivery_records(project_id):
     return records
 
 
+def live_workflow(root):
+    data = snapshot(root)
+    # A paused job can be cancelled or requeued while there is no Worker in the graph.
+    if data and data['owner'] == 'worker' and DB_PATH.is_file() and not DB_PATH.is_symlink():
+        with closing(sqlite3.connect(DB_PATH.as_uri() + '?mode=ro', uri=True, timeout=3)) as db:
+            row = db.execute('SELECT status FROM jobs WHERE id=? AND project_id=?',
+                             (root.name, root.name)).fetchone()
+            if row:
+                data['job_status'] = row[0]
+    return data
+
+
 def project_lifecycle(project_id):
 
     if not re.fullmatch(
@@ -150,6 +166,7 @@ def project_lifecycle(project_id):
     return {
         "project_id": project_id,
 
+        "workflow": live_workflow(root),
         "generation": {
             "total": len(tasks),
             "completed": completed,

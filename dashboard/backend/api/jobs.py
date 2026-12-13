@@ -1,3 +1,11 @@
+import asyncio
+import json
+import re
+import sqlite3
+
+from fastapi.responses import StreamingResponse
+from core.v4.run_control import snapshot
+from dashboard.backend.settings import WORKSPACE_DIR
 from dashboard.backend.security import require_control
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
@@ -105,3 +113,65 @@ def retry_job(job_id: str):
         )
 
     return store.get(job_id)
+
+
+@router.post("/{job_id}/pause", dependencies=[Depends(require_control)])
+def pause_job(job_id: str):
+    if not store.pause(job_id):
+        raise HTTPException(409, "仅已审批且尚未提交交付的任务可以暂停")
+    return store.get(job_id)
+
+
+@router.post("/{job_id}/resume", dependencies=[Depends(require_control)])
+def resume_job(job_id: str):
+    if not store.resume(job_id):
+        raise HTTPException(409, "任务尚未暂停或队列已满")
+    return store.get(job_id)
+
+
+def _workflow(job_id):
+    if not re.fullmatch(r'job_[0-9a-f]{16}', job_id):
+        raise HTTPException(404, "项目任务不存在")
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "项目任务不存在")
+    root = WORKSPACE_DIR / job_id
+    if job['project_id'] not in (None, job_id) or root.is_symlink():
+        raise HTTPException(409, "项目路径无效")
+    try:
+        data = snapshot(root) if job['project_id'] else None
+    except (sqlite3.Error, OSError):
+        raise HTTPException(503, "工作流记录暂不可用")
+    return {'status': job['status'], 'workflow': data}
+
+
+@router.get("/{job_id}/workflow")
+def workflow_job(job_id: str):
+    return _workflow(job_id)
+
+
+@router.get("/{job_id}/events")
+async def workflow_events(job_id: str):
+    first = await asyncio.to_thread(_workflow, job_id)
+
+    async def stream():
+        item, previous, idle = first, None, 0
+        while True:
+            payload = json.dumps(item, ensure_ascii=False, separators=(',', ':'))
+            if payload != previous:
+                yield 'data: ' + payload + '\n\n'
+                previous, idle = payload, 0
+            elif idle >= 15:
+                yield ': heartbeat\n\n'
+                idle = 0
+            if item['status'] in ('paused', 'cancelled', 'failed', 'completed', 'interrupted', 'awaiting_approval'):
+                return
+            await asyncio.sleep(1)
+            idle += 1
+            try:
+                item = await asyncio.to_thread(_workflow, job_id)
+            except (HTTPException, sqlite3.Error):
+                return  # EventSource reconnects; the read-only snapshot remains available.
+
+    return StreamingResponse(stream(), media_type='text/event-stream',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})

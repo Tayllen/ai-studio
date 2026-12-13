@@ -11,6 +11,7 @@ from core.v4.project_detector import ProjectDetector
 from core.v4.image_manager import ImageManager
 from core.v4.sandbox_executor import SandboxExecutor
 from core.v4.storage_manager import StorageManager
+from core.v4.run_control import boundary
 from core.v4.workspace_manager import WorkspaceManager
 from core.v4.build_registry import get_build_config
 from core.v4.acceptance import local_image, Unavailable
@@ -174,6 +175,7 @@ class BuildEngine:
         reports = []
 
         for module in modules:
+            boundary('building', 'build:' + module['language'] + ':' + module['relative_path'])
 
             print(
                 "[构建模块]",
@@ -185,6 +187,7 @@ class BuildEngine:
             report = self.build_module(module)
 
             reports.append(report)
+            boundary()
 
             print(
                 "[构建结果]",

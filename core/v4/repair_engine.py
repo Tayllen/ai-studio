@@ -14,6 +14,7 @@ from core.v4.model_limiter import LimitedModelRouter
 from core.v4.quality_gate import QualityGate
 
 from core.v4.repair_transaction import RepairTransaction
+from core.v4.run_control import StopWorkflow, boundary
 from core.v4.workspace_manager import WorkspaceManager
 
 from core.v4.repair_policy import (
@@ -411,11 +412,13 @@ class RepairEngine:
                         flush=True,
                     )
 
+                    boundary("repairing", f"repair:{attempt}")
                     response = self.router.invoke(
                         role,
                         prompt,
                     )
 
+                    boundary()
                     changes = self.parse_changes(
                         root,
                         response,
@@ -458,6 +461,7 @@ class RepairEngine:
 
                     if report["success"]:
 
+                        boundary("delivering", "repair_commit")
                         result = self.save({
                             "status": "repaired",
                             "repair_hashes": repaired,
@@ -472,6 +476,8 @@ class RepairEngine:
                     if report["status"] in ("environment_unavailable", "verification_incomplete"):
                         break
 
+                except StopWorkflow:
+                    raise
                 except Exception as error:
 
                     history.append({

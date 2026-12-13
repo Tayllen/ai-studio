@@ -1,5 +1,8 @@
 import json
 import threading
+import time
+
+from core.v4.run_control import model_start
 
 from pathlib import Path
 
@@ -55,7 +58,9 @@ class LimitedModelRouter:
 
     def invoke(self, role, prompt):
 
-        provider = self.provider_name(role)
+        config = json.loads(MODEL_CONFIG.read_text(encoding="utf-8"))[role]
+        provider = config["provider"]
+        queued = time.monotonic_ns()
 
         limiter = PROVIDER_LIMITS.get(
             provider
@@ -70,6 +75,7 @@ class LimitedModelRouter:
         with limiter:
 
             with GLOBAL_LIMIT:
+                model_start(provider, config.get("model", ""), (time.monotonic_ns() - queued) // 1_000_000)
 
                 with COUNTER_LOCK:
 

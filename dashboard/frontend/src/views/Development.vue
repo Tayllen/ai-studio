@@ -22,6 +22,11 @@ const states: Record<string, string> = {
   awaiting_approval: '等待审批',
   approved: '等待开发',
   developing: '正在开发',
+  pause_requested: '正在暂停 · 等待安全边界',
+  paused: '已暂停',
+  cancel_requested: '正在取消 · 等待安全边界',
+  pending: '待执行', running: '运行中', blocked: '依赖阻塞',
+  deferred: '已暂缓', started: '已开始', resuming: '恢复中', delivered: '已交付',
   verifying: '质量验收与交付',
   building: '正在构建',
   testing: '正在测试',
@@ -33,6 +38,61 @@ const states: Record<string, string> = {
   cancelled: '已取消'
 }
 
+const mayPause = ['approved', 'developing', 'verifying', 'building', 'testing', 'repairing']
+const mayCancel = [...mayPause, 'queued', 'planning', 'awaiting_approval', 'paused', 'pause_requested']
+const settled = ['completed', 'cancelled', 'paused', 'interrupted', 'failed', 'awaiting_approval']
+const workflow = ref<any>(null)
+const streamState = ref('')
+let stream: EventSource | undefined
+let selected = ''
+let selectionVersion = 0
+
+function closeStream() {
+  stream?.close()
+  stream = undefined
+}
+
+function duration(ms?: number) {
+  if (ms == null) return '—'
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + ' s' : ms + ' ms'
+}
+
+async function monitor(job: any) {
+  if (stopped || job.id !== selected) return
+  const id = selected
+  const route = '/api/jobs/' + id
+  if (settled.includes(job.status) || !window.EventSource) {
+    closeStream()
+    streamState.value = settled.includes(job.status) ? '最近记录' : '轮询更新'
+    const data = await api(route + '/workflow')
+    if (selected === id && !stream) workflow.value = data.workflow
+    return
+  }
+  if (stream) return
+  streamState.value = '连接中'
+  const current = new EventSource(route + '/events')
+  stream = current
+  current.onmessage = event => {
+    if (stream !== current || selected !== id) return
+    const data = JSON.parse(event.data)
+    workflow.value = data.workflow
+    if (detail.value?.id === id) detail.value.status = data.status
+    const row = jobs.value.find(x => x.id === id)
+    if (row) row.status = data.status
+    streamState.value = '实时更新'
+    if (settled.includes(data.status)) {
+      closeStream()
+      streamState.value = '最近记录'
+    }
+  }
+  current.onerror = () => {
+    if (stream === current) {
+      closeStream()
+      streamState.value = '等待重连'
+    }
+  }
+}
+
 async function refresh() {
 
   try {
@@ -41,10 +101,13 @@ async function refresh() {
 
     jobs.value = data.jobs
 
-    if (detail.value) {
-      detail.value = await api(
-        '/api/jobs/' + detail.value.id
-      )
+    if (selected) {
+      const version = selectionVersion
+      const data = await api('/api/jobs/' + selected)
+      if (!stopped && version === selectionVersion) {
+        detail.value = data
+        await monitor(data)
+      }
     }
 
     error.value = ''
@@ -139,10 +202,16 @@ async function submit() {
 }
 
 async function openDetail(row: any) {
-
+  closeStream()
+  workflow.value = null
+  detail.value = null
+  selected = row.id
+  const version = ++selectionVersion
   try {
-
-    detail.value = await api('/api/jobs/' + row.id)
+    const data = await api('/api/jobs/' + row.id)
+    if (version !== selectionVersion || stopped) return
+    detail.value = data
+    await monitor(data)
 
   } catch {
 
@@ -156,11 +225,12 @@ async function action(job: any, name: string) {
   try {
 
     await ElMessageBox.confirm(
-      name === 'approve'
-        ? '确认此开发方案？'
-        : name === 'retry'
-          ? '确认重新执行这个项目？'
-          : '确认取消这个等待中的项目？',
+      ({
+        approve: '确认此开发方案？', retry: '确认重新执行这个项目？',
+        pause: '停止派发新任务。已发出的调用或容器会在安全边界结束，然后保存检查点。',
+        resume: '沿用已审批方案和已验证文件，恢复剩余工作？',
+        cancel: '确认取消？运行中的调用会先收尾。已生成文件保留，不再继续交付。'
+      } as Record<string, string>)[name] || '确认操作？',
       '操作确认'
     )
 
@@ -175,7 +245,10 @@ async function action(job: any, name: string) {
     )
 
     if (detail.value?.id === job.id) {
+      ++selectionVersion
       detail.value = updated
+      closeStream()
+      void monitor(updated).catch(() => { streamState.value = '等待刷新' })
     }
 
     const index = jobs.value.findIndex(
@@ -200,6 +273,7 @@ onMounted(refresh)
 onUnmounted(() => {
   stopped = true
   clearTimeout(timer)
+  closeStream()
 })
 </script>
 
@@ -211,7 +285,7 @@ onUnmounted(() => {
 
       <div>
         <h1>开发任务中心</h1>
-        <p>需求提交 · 开发方案审批 · 项目队列</p>
+        <p>需求提交 · 开发方案审批 · LangGraph 运行监控</p>
       </div>
 
       <el-button type="primary" @click="dialog = true">
@@ -262,7 +336,7 @@ onUnmounted(() => {
           min-width="200"
         />
 
-        <el-table-column label="操作" min-width="180">
+        <el-table-column label="操作" min-width="230">
 
           <template #default="{ row }">
 
@@ -283,7 +357,7 @@ onUnmounted(() => {
               审批
             </el-button>
 
-                        <el-button
+            <el-button
               v-if="['failed','interrupted'].includes(row.status)"
               link
               type="warning"
@@ -292,8 +366,12 @@ onUnmounted(() => {
               重试
             </el-button>
 
+            <el-button v-if="mayPause.includes(row.status)" link type="warning"
+              @click.stop="action(row, 'pause')">暂停</el-button>
+            <el-button v-if="row.status === 'paused'" link type="success"
+              @click.stop="action(row, 'resume')">继续</el-button>
             <el-button
-              v-if="['queued','approved','awaiting_approval'].includes(row.status)" 
+              v-if="mayCancel.includes(row.status)"
               link
               type="danger"
               @click.stop="action(row, 'cancel')"
@@ -322,6 +400,49 @@ onUnmounted(() => {
         {{ states[detail.status] || detail.status }}
       </p>
 
+      <section v-if="workflow" class="workflow-panel">
+        <div class="workflow-title">
+          <h3>工作流监控 · {{ workflow.completed }}/{{ workflow.total }} 个节点完成</h3>
+          <el-tag size="small" type="info">{{ streamState }}</el-tag>
+        </div>
+        <el-progress :percentage="Math.floor(100 * workflow.completed / Math.max(1,workflow.total))" />
+        <p class="thread">Thread · {{ workflow.thread }}</p>
+        <el-table :data="workflow.nodes" max-height="380" size="small">
+          <el-table-column prop="id" label="节点" min-width="100" />
+          <el-table-column prop="role" label="角色" min-width="120" />
+          <el-table-column label="任务状态" min-width="115">
+            <template #default="{ row }">
+              <el-tag :type="row.status === 'failed' ? 'danger' : row.status === 'completed' ? 'success' : 'info'">
+                {{ states[row.status] || row.status }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="attempts" label="尝试" width="64" />
+          <el-table-column label="就绪等待" min-width="100">
+            <template #default="{ row }">{{ duration(row.wait_ms) }}</template>
+          </el-table-column>
+          <el-table-column label="执行耗时" min-width="100">
+            <template #default="{ row }">{{ duration(row.elapsed_ms) }}</template>
+          </el-table-column>
+        </el-table>
+        <el-collapse>
+          <el-collapse-item title="最近节点事件、模型排队与修复记录" name="events">
+            <div v-for="event in workflow.events" :key="event.seq" class="workflow-line">
+              <time>{{ new Date(event.at_ms).toLocaleTimeString() }}</time>
+              <code>{{ event.node }}</code>
+              <span>{{ states[event.state] || event.state }}
+                <small v-if="event.wait_ms != null"> · 等待 {{ duration(event.wait_ms) }}</small>
+              </span>
+            </div>
+          </el-collapse-item>
+          <el-collapse-item title="最近检查点" name="checkpoints">
+            <div v-for="cp in workflow.checkpoints" :key="cp.cid" class="workflow-line">
+              <time>{{ new Date(cp.at_ms).toLocaleTimeString() }}</time>
+              <span>步骤 {{ cp.step }}</span><code>{{ cp.cid }}</code>
+            </div>
+          </el-collapse-item>
+        </el-collapse>
+      </section>
       <h3>开发需求</h3>
 
       <pre>{{ detail.requirement }}</pre>
@@ -407,6 +528,13 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.workflow-panel { margin: 18px 0; padding: 16px; border: 1px solid var(--el-border-color); border-radius: 12px; }
+.workflow-title { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.workflow-line { display:grid; grid-template-columns: 90px minmax(90px, 1fr) 2fr; gap:12px; padding:5px 0; }
+.workflow-line, .thread { overflow-wrap:anywhere; font-size:13px; }
+.thread, .workflow-line time { color:var(--el-text-color-secondary); }
+@media (max-width:600px) { .workflow-line { grid-template-columns: 1fr; gap:2px; } }
+
 
 .development-header {
   display:flex;

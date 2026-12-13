@@ -1,6 +1,25 @@
-# AI Studio V4.1 · 可靠性交付
+# AI Studio V4.2 · LangGraph 深度集成
 
-本地 WSL 单用户环境。`main_v4.py` 和 Dashboard Worker 使用同一条 LangGraph 主图：已审批计划 → SQLite 任务领取和依赖执行 → 文件复核 → 离线构建与测试 → 有限修复 → 交付。`main_v3.py` 是兼容入口，不提供 V4.1 的全部保护。安装依赖以 `pyproject.toml` / `uv.lock` 和 Dashboard 自己的依赖文件为准；当前要求 Python ≥ 3.13、项目 `.venv`、已配置的模型路由、Rootless Docker、D/E 挂载及磁盘余量。配置和限额见 `core/v4/config.py`。
+本地 WSL 单用户环境。`main_v4.py` 和 Dashboard Worker 使用同一条 LangGraph 主图：已审批计划 → SQLite 任务领取和依赖执行 → 文件复核 → 离线构建与测试 → 有限修复 → 交付。`main_v3.py` 是兼容入口，不提供 V4.1 / V4.2 的全部保护。安装依赖以 `pyproject.toml` / `uv.lock` 和 Dashboard 自己的依赖文件为准；当前要求 Python ≥ 3.13、项目 `.venv`、已配置的模型路由、Rootless Docker、D/E 挂载及磁盘余量。配置和限额见 `core/v4/config.py`。
+
+## V4.2 工作流与控制
+
+- 依旧由原入口规划、人工审批。审批后 `StateGraph` 负责派发、汇总、验收、暂停和终止；生成任务是 LangGraph `@task`，不是独立线程池。按任务逐个完成并释放依赖，不用等同一层所有分支。就绪任务数量受原有 `MAX_WORKERS` 限制，编排节点另占一个执行位；没有提高模型全局或单供应商限额。
+- 每个完整运行使用独立 `thread_id`。`ProjectSaver` 实现同步 `BaseCheckpointSaver`，`durability=sync`；图快照与 pending writes 分别写入现有项目 `tasks.db` 中的 `lg_checkpoints`、`lg_writes`。`workflow_runs` 和 `workflow_events` 保存关联、阶段与节点时间。首次执行自动建表，不用手工迁移。任务表才是业务副作用的依据，检查点不持有需求正文、源码、完整结果或提示词。旧版无记录项目仍可读取。
+- 暂停在独立的 `interrupt()` 节点落盘，继续使用 `Command(resume=...)`，不跳过审批或 V4.1 文件核验。恢复绑定执行入口、方案、需求、复核哈希与发布参数。若进程异常退出，已完成副作用以校验后的任务行为准；并行派发中断时从同一线程重建就绪集合，不按并发完成顺序重放旧结果。验收中暂停会回滚未提交修复，继续时重做验收。控制台的异常中断仍须人工重试；不要直接改数据库。
+- **协作式控制，不是强杀。** 暂停/取消后停止派发，排队等待模型配额的调用在获配额后再次检查；已发出的模型请求或在跑的容器允许安全结束。耗时取决于当前调用。取消保留文件并结束本次运行。已进入 `delivering` 的最终提交不可暂停或取消。规划阶段可以取消，暂停仅适用于已审批项目。
+
+控制台「开发任务 → 详情」通过服务器事件流展示最新进度、节点耗时、就绪等待、实际路由模型名和限流排队、修复阶段及检查点。服务端每秒检查并推送变更，最近 60 条事件和 20 个检查点；不是逐 Token 推流。操作仍需现有控制密钥。`pause_requested` / `cancel_requested` 仅表示请求已受理，等到 `paused` / `cancelled` 才表示已停。暂停后继续会重新进入已审批队列。原「工作流」画布按既有刷新周期展示项目（含 CLI）的阶段和节点计时。无供应商用量证据时不推算 Token。
+
+```sh
+# 另开终端控制 CLI 发起的运行；控制命令不会等待执行锁
+.venv/bin/python main_v4.py --status PROJECT_ID
+.venv/bin/python main_v4.py --pause PROJECT_ID
+.venv/bin/python main_v4.py --resume PROJECT_ID
+.venv/bin/python main_v4.py --cancel PROJECT_ID
+```
+
+若原运行带 `--accept-existing` 或 `--new-release`，恢复时须保持相同参数。`--status` 可读运行摘要，`--pause` / `--cancel` 不能代替控制台管理 Worker 项目。只有成功交付返回 CLI 成功状态，暂停不是交付完成。API：`GET /api/jobs/{id}/workflow`、`GET /api/jobs/{id}/events`（SSE），`POST /api/jobs/{id}/pause`、`/resume`、`/cancel`。线上启用需要单独批准：队列空闲时构建正式 Vue 静态资源，并让 Dashboard 与 Worker 一同加载对应版本，避免新接口与旧 Worker 混用。不要重启 Docker 或 OpenClaw。
 
 ## 运行与恢复
 
@@ -44,9 +63,14 @@
 
 ```sh
 export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
-PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability
+PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42
 .venv/bin/python -B -m dashboard.backend.tests.test_job_store
 .venv/bin/python -B -m tests.v4.test_project_detector
+# Dashboard 的 FastAPI 和 Worker 的 LangGraph 分属不同虚拟环境
+dashboard/.venv/bin/python -B -m unittest -bv dashboard.backend.tests.test_workflow_controls
+(cd dashboard/frontend && node tests/workflow-controls.cjs && node_modules/.bin/vue-tsc -b --force)
+# 如需验证打包而不改正式 dist，显式传入独立临时输出目录
+(cd dashboard/frontend && node_modules/.bin/vite build --outDir "$(mktemp -d)/dist")
 # 仅在队列空闲且本机已有 Python、Alpine、Go、PHP 镜像和 requests==2.32.5 wheel 缓存时运行：
 AI_STUDIO_LOCAL_DOCKER=1 .venv/bin/python -B -m unittest -bv tests.v4.test_delivery_pipeline
 ```

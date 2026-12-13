@@ -154,6 +154,49 @@ class DockerAcceptanceTests(unittest.TestCase):
         tests = json.loads(next((self.base / 'logs/tests').glob('*.json')).read_text())
         self.assertEqual({m['language']: m['test_count'] for m in tests['modules']}, {'python': 1, 'static_web': 1})
 
+    def test_pause_after_real_build_and_resume_without_regeneration(self):
+        from core.v4.run_control import snapshot
+        from dashboard.backend.services.job_store import JobStore
+        jobs = JobStore(self.base / 'jobs.db')
+        job = jobs.submit('pause', 'offline pause')
+        ident = job['id']
+        jobs.claim_next()
+        tasks = [dict(id='api', title='api', description='demo', role='backend', dependencies=[],
+                      deliverables=['backend/main.py']),
+                 dict(id='qa', title='qa', description='demo', role='tester', dependencies=['api'],
+                      deliverables=['tests/test_main.py'])]
+        jobs.save_plan(ident, {'tasks': tasks})
+        jobs.approve(ident)
+        job = jobs.claim_next()
+        adapter = development.DevelopmentAdapter()
+        root = adapter.initialize_project(job)
+        jobs.attach_project(ident, root.name)
+        responses = [json.dumps({'files': [{'path': 'backend/main.py', 'content': 'value=42'}]}),
+                     json.dumps({'files': [{'path': 'tests/test_main.py', 'content':
+                         'import unittest\nfrom backend.main import value\nclass T(unittest.TestCase):\n'
+                         ' def test_value(self): self.assertEqual(value,42)\n'}]})]
+        def control(stage):
+            if stage is None and jobs.get(ident)['status'] == 'building' and list(
+                    (self.base / 'logs/sandbox').glob('build-*.json')):
+                self.assertTrue(jobs.pause(ident))
+            return jobs.set_stage(ident, stage)
+        with patch('core.v4.model_limiter.LimitedModelRouter.invoke', side_effect=responses) as local:
+            first = adapter.execute(job, root, control=control)
+            self.assertEqual(local.call_count, 2)
+        jobs.finish(ident, False, first)
+        self.assertEqual(first['status'], 'paused')
+        self.assertFalse(list((self.base / 'artifacts').glob('*/release_*')))
+        self.assertEqual(snapshot(root)['completed'], 2)
+        self.assertTrue(jobs.resume(ident))
+        result = adapter.execute(jobs.claim_next(), root, control=lambda stage: jobs.set_stage(ident, stage))
+        self.assertEqual(jobs.get(ident)['status'], 'delivering')
+        self.assertFalse(jobs.cancel(ident))
+        jobs.finish(ident, result['success'], result)
+        self.assertTrue(result['success'], result)
+        self.assertEqual(result['thread_id'], first['thread_id'])
+        self.assertEqual(len(list((self.base / 'artifacts').glob('*/release_*'))), 1)
+        self.assertEqual([t['attempts'] for t in TaskStore(root).get_tasks()], [1, 1])
+
     def test_go(self):
         self.put({'backend/go.mod': 'module example.local/calc\n\ngo 1.25\n',
                   'backend/main.go': 'package calc\nfunc Add(a,b int) int {return a+b}\n',

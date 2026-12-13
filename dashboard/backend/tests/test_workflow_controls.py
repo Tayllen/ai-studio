@@ -1,0 +1,100 @@
+"""Isolated Dashboard API checks; run with the Dashboard Python, without LangGraph."""
+import asyncio
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import httpx
+from fastapi import FastAPI
+
+from core.v4.run_control import RunJournal
+from core.v4.task_store import TaskStore
+from dashboard.backend import settings
+from dashboard.backend.services.job_store import JobStore
+
+
+class DashboardControls(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.base = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(settings, 'DASHBOARD_ROOT', self.base))
+        self.enterContext(patch.object(settings, 'WORKSPACE_DIR', self.base))
+        # The API normally creates the key and store at import. Use a disposable test process.
+        self.store = JobStore(self.base / 'jobs.db')
+        with patch('dashboard.backend.services.job_store.JobStore', return_value=self.store):
+            from dashboard.backend.api import jobs
+            from dashboard.backend import security
+        self.enterContext(patch.object(jobs, 'WORKSPACE_DIR', self.base))
+        self.enterContext(patch.object(jobs, 'store', self.store))
+        self.enterContext(patch.object(security, 'CONTROL_KEY', 'temporary-test-key'))
+        self.headers = {'X-AI-Studio-Key': security.CONTROL_KEY}
+        app = FastAPI()
+        app.include_router(jobs.router)
+        self.client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                                   base_url='http://127.0.0.1:7979'))
+        self.ident = self.store.submit('test', 'private requirement')['id']
+        self.route = '/api/jobs/' + self.ident
+        self.store.claim_next()
+        self.store.save_plan(self.ident, {'tasks': []})
+
+    async def test_auth_and_state_transitions(self):
+        for action in ('pause', 'resume', 'cancel'):
+            self.assertEqual((await self.client.post(self.route + '/' + action)).status_code, 401)
+        async def post(action):
+            return await self.client.post(self.route + '/' + action, headers=self.headers)
+        self.assertEqual((await post('pause')).status_code, 409)
+        self.assertEqual((await post('resume')).status_code, 409)
+        self.assertEqual((await post('approve')).status_code, 200)
+        self.assertEqual((await post('pause')).json()['status'], 'paused')
+        self.assertEqual((await post('resume')).json()['status'], 'approved')
+        self.store.claim_next()
+        self.store.set_stage(self.ident, 'building')
+        self.assertEqual((await post('pause')).json()['status'], 'pause_requested')
+        self.assertEqual((await post('resume')).status_code, 409)
+        self.assertEqual((await post('cancel')).json()['status'], 'cancel_requested')
+        self.store.finish(self.ident, True)
+        self.assertEqual(self.store.get(self.ident)['status'], 'cancelled')
+
+    async def test_read_only_sse_lifecycle_and_redaction(self):
+        from dashboard.backend.api.jobs import workflow_events
+        self.assertIsNone((await self.client.get(self.route + '/workflow')).json()['workflow'])
+        self.store.approve(self.ident)
+        self.store.claim_next()
+        self.store.attach_project(self.ident, self.ident)
+        store = TaskStore(self.base / self.ident)
+        store.add_task({'id': 'api', 'role': 'backend', 'title': 'private title', 'description': 'private content',
+                        'deliverables': ['backend/api.py'], 'dependencies': []})
+        with store.session() as db:
+            db.execute('CREATE TABLE lg_checkpoints(thread,ns,cid,step,at_ms,data)')
+        journal = RunJournal(store, {}, 'private requirement', lambda s: None, reviewed={}, new_release=False)
+        with store.session() as db:
+            db.execute('INSERT INTO lg_checkpoints VALUES (?, ?, ?, ?, ?, ?)',
+                       (journal.thread, '', '123', 1, 1000, 'private checkpoint'))
+        resp = await workflow_events(self.ident)
+        self.assertEqual(resp.media_type, 'text/event-stream')
+        first = await anext(resp.body_iterator)
+        self.assertNotIn('private', first)
+        self.assertIn('developing', first)
+        self.store.pause(self.ident)
+        journal.finish('paused')
+        self.store.finish(self.ident, False)
+        second = await asyncio.wait_for(anext(resp.body_iterator), timeout=4)
+        self.assertEqual(json.loads(second.removeprefix('data: '))['status'], 'paused')
+        response = await self.client.get(self.route + '/events')
+        self.assertIn('text/event-stream', response.headers['content-type'])
+        self.assertNotIn('private', response.text)
+        record = json.loads(response.text.removeprefix('data: '))['workflow']
+        self.assertEqual(record['thread'], journal.thread)
+        self.assertEqual(record['checkpoints'][0]['cid'], '123')
+        self.assertEqual(record['nodes'][0]['id'], 'api')
+        from dashboard.backend.services import lifecycle
+        with patch.object(lifecycle, 'DB_PATH', self.store.db_path):
+            self.assertEqual(lifecycle.live_workflow(store.root)['job_status'], 'paused')
+            self.assertTrue(self.store.cancel(self.ident))
+            self.assertEqual(lifecycle.live_workflow(store.root)['job_status'], 'cancelled')
+        self.assertEqual((await self.client.get('/api/jobs/invalid/workflow')).status_code, 404)
+
+
+if __name__ == '__main__':
+    unittest.main()

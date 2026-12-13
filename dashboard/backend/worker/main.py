@@ -57,6 +57,9 @@ class Worker:
 
             if job["status"] == "planning":
 
+                if self.store.get(job_id)["status"] == "cancel_requested":
+                    self.store.finish(job_id, success=False)
+                    return
                 plan = self.adapter.plan(
                     job["requirement"]
                 )
@@ -68,7 +71,7 @@ class Worker:
                 )
 
                 print(
-                    "[Worker] 等待用户审批:",
+                    "[Worker] 规划结束:", self.store.get(job_id)["status"],
                     job_id,
                     flush=True,
                 )
@@ -87,7 +90,7 @@ class Worker:
                 result = self.adapter.execute(
                     job,
                     root,
-                    lambda stage: self.store.set_stage(
+                    control=lambda stage: self.store.set_stage(
                         job_id, stage
                     ),
                 )

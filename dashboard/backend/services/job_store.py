@@ -195,7 +195,7 @@ class JobStore:
                     'building',
                     'testing',
                     'repairing',
-                    'delivering', 'verifying'
+                    'delivering', 'verifying', 'pause_requested', 'cancel_requested'
                 )
             """).fetchone()[0]
 
@@ -247,12 +247,12 @@ class JobStore:
 
             cursor = conn.execute("""
                 UPDATE jobs
-                SET plan = ?,
+                SET plan = CASE WHEN status='cancel_requested' THEN NULL ELSE ? END,
                     project_id = ?,
-                    status = 'awaiting_approval',
+                    status = CASE WHEN status='cancel_requested' THEN 'cancelled' ELSE 'awaiting_approval' END,
                     updated_at = ?
                 WHERE id = ?
-                AND status = 'planning'
+                AND status IN ('planning','cancel_requested')
             """, (
                 json.dumps(plan, ensure_ascii=False),
                 project_id,
@@ -281,26 +281,34 @@ class JobStore:
 
             return cursor.rowcount == 1
 
-    def cancel(self, job_id):
-
+    def pause(self, job_id):
+        # Only approved development can be resumed. Never promote an unapproved plan.
         with self.connect() as conn:
+            return conn.execute("""
+                UPDATE jobs SET status=CASE WHEN status='approved' THEN 'paused' ELSE 'pause_requested' END,
+                    updated_at=? WHERE id=? AND plan IS NOT NULL AND status IN
+                    ('approved','developing','verifying','building','testing','repairing')
+            """, (now(), job_id)).rowcount == 1
 
-            cursor = conn.execute("""
-                UPDATE jobs
-                SET status = 'cancelled',
-                    updated_at = ?
-                WHERE id = ?
-                AND status IN (
-                    'queued',
-                    'awaiting_approval',
-                    'approved'
-                )
-            """, (
-                now(),
-                job_id,
-            ))
+    def resume(self, job_id):
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            waiting = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','approved','awaiting_approval')").fetchone()[0]
+            if waiting >= MAX_QUEUED_JOBS:
+                return False
+            return conn.execute("""
+                UPDATE jobs SET status='approved', error=NULL, result=NULL, updated_at=?
+                WHERE id=? AND status='paused' AND plan IS NOT NULL
+            """, (now(), job_id)).rowcount == 1
 
-            return cursor.rowcount == 1
+    def cancel(self, job_id):
+        with self.connect() as conn:
+            return conn.execute("""
+                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','paused')
+                    THEN 'cancelled' ELSE 'cancel_requested' END, updated_at=?
+                WHERE id=? AND status IN ('queued','approved','awaiting_approval','paused',
+                    'planning','developing','verifying','building','testing','repairing','pause_requested')
+            """, (now(), job_id)).rowcount == 1
 
     def recover_interrupted(self):
 
@@ -308,7 +316,8 @@ class JobStore:
 
             cursor = conn.execute("""
                 UPDATE jobs
-                SET status = 'interrupted',
+                SET status = CASE status WHEN 'pause_requested' THEN 'paused'
+                      WHEN 'cancel_requested' THEN 'cancelled' ELSE 'interrupted' END,
                     updated_at = ?
                 WHERE status IN (
                     'planning',
@@ -316,7 +325,7 @@ class JobStore:
                     'building',
                     'testing',
                     'repairing',
-                    'delivering', 'verifying'
+                    'delivering', 'verifying', 'pause_requested', 'cancel_requested'
                 )
             """, (now(),))
 
@@ -330,9 +339,10 @@ class JobStore:
 
             cursor = conn.execute("""
                 UPDATE jobs
-                SET status = ?,
-                    result = ?,
-                    error = ?,
+                SET status = CASE status WHEN 'cancel_requested' THEN 'cancelled'
+                      WHEN 'pause_requested' THEN 'paused' ELSE ? END,
+                    result = CASE WHEN status IN ('cancel_requested','pause_requested') THEN NULL ELSE ? END,
+                    error = CASE WHEN status IN ('cancel_requested','pause_requested') THEN NULL ELSE ? END,
                     updated_at = ?
                 WHERE id = ?
                 AND status IN (
@@ -341,7 +351,7 @@ class JobStore:
                     'building',
                     'testing',
                     'repairing',
-                    'delivering', 'verifying'
+                    'delivering', 'verifying', 'pause_requested', 'cancel_requested'
                 )
             """, (
                 status,
@@ -376,7 +386,7 @@ class JobStore:
                 SET project_id = ?,
                     updated_at = ?
                 WHERE id = ?
-                AND status = 'developing'
+                AND status IN ('developing','pause_requested','cancel_requested')
                 AND (
                     project_id IS NULL
                     OR project_id = ?
@@ -449,30 +459,22 @@ class JobStore:
 
             return cursor.rowcount == 1
 
-
-    def set_stage(self, job_id, stage):
-
-        if stage not in ("developing", "verifying"):
-
+    def set_stage(self, job_id, stage=None):
+        """The final delivering transition and stop requests serialize in one database."""
+        stages = ('developing', 'verifying', 'building', 'testing', 'repairing', 'delivering')
+        if stage is not None and stage not in stages:
             raise ValueError("非法执行阶段")
-
         with self.connect() as conn:
-
-            cursor = conn.execute("""
-                UPDATE jobs
-                SET status = ?,
-                    updated_at = ?
-                WHERE id = ?
-                AND status IN (
-                    'developing',
-                    'verifying'
-                )
-            """, (
-                stage,
-                now(),
-                job_id,
-            ))
-
-            if cursor.rowcount != 1:
-
-                raise RuntimeError("执行阶段更新失败")
+            if stage is not None:
+                conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT status FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if row is None:
+                raise RuntimeError('执行任务已不存在')
+            status = row['status']
+            if status in ('pause_requested', 'cancel_requested'):
+                return 'pause' if status == 'pause_requested' else 'cancel'
+            if status not in stages or (status == 'delivering' and stage not in (None, 'delivering')):
+                raise RuntimeError('执行阶段更新失败')
+            if stage is not None and status != stage:
+                conn.execute('UPDATE jobs SET status=?,updated_at=? WHERE id=?', (stage, now(), job_id))
+            return None
