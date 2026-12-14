@@ -12,6 +12,7 @@ from dashboard.backend.security import (
 
 from dashboard.backend.services.model_manager import (
     public_config,
+    business_catalog,
     provider_status,
     update_models,
     list_backups,
@@ -53,6 +54,7 @@ def models():
 
     return {
         "agents": public_config(),
+        "codex_models": business_catalog(),
         "providers": provider_status(),
     }
 

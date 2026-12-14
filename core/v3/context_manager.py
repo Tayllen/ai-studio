@@ -62,7 +62,7 @@ class ContextManager:
         sections.append(
             "当前任务：\n"
             + json.dumps(
-                task,
+                {k: v for k, v in task.items() if k not in ('error', 'result')},
                 ensure_ascii=False,
                 indent=2
             )

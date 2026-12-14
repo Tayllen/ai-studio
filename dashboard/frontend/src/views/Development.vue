@@ -35,6 +35,13 @@ const states: Record<string, string> = {
   completed: '已完成',
   failed: '失败',
   interrupted: '已中断',
+  generation_failed: '代码生成失败', manual_retry: '按上次错误重新生成',
+  trailing_comma: '已移除 JSON 尾逗号', blank_key_fragment: '已移除多余的空字段片段',
+  python_escapes: '已还原重复转义的 Python 代码',
+  retry_json: 'JSON 格式错误，自动重试一次', retry_python: 'Python 语法错误，自动重试一次',
+  retry_shape: '交付结构错误，自动重试一次', retry_missing: '缺少交付文件，自动重试一次',
+  retry_empty: '交付内容为空，自动重试一次', retry_escapes: '转义异常，自动重试一次',
+  retry_file_json: 'JSON 文件格式错误，自动重试一次', retry_encoding: '文本编码错误，自动重试一次',
   cancelled: '已取消'
 }
 
@@ -50,6 +57,14 @@ let selectionVersion = 0
 function closeStream() {
   stream?.close()
   stream = undefined
+}
+
+function nodeIssues(run: any): string[] {
+  return (run?.nodes || []).filter((node: any) => node.issue).map((node: any) => {
+    const { message, line, column } = node.issue
+    const where = (line ? ` · 第 ${line} 行` : '') + (column ? `，第 ${column} 列` : '')
+    return `${node.id} · ${message}${where}`
+  })
 }
 
 function duration(ms?: number) {
@@ -226,7 +241,7 @@ async function action(job: any, name: string) {
 
     await ElMessageBox.confirm(
       ({
-        approve: '确认此开发方案？', retry: '确认重新执行这个项目？',
+        approve: '确认此开发方案？', retry: '重试会复核并保留已完成文件，恢复失败及受阻任务，再执行验收。可能调用模型，确认重试？',
         pause: '停止派发新任务。已发出的调用或容器会在安全边界结束，然后保存检查点。',
         resume: '沿用已审批方案和已验证文件，恢复剩余工作？',
         cancel: '确认取消？运行中的调用会先收尾。已生成文件保留，不再继续交付。'
@@ -407,6 +422,9 @@ onUnmounted(() => {
         </div>
         <el-progress :percentage="Math.floor(100 * workflow.completed / Math.max(1,workflow.total))" />
         <p class="thread">Thread · {{ workflow.thread }}</p>
+        <el-alert v-if="workflow.status === 'generation_failed'" type="error" :closable="false"
+          title="代码生成失败，本轮尚未执行构建和测试。重试会重新校验已完成文件。" />
+        <p v-for="reason in nodeIssues(workflow)" :key="reason" class="red">{{ reason }}</p>
         <el-table :data="workflow.nodes" max-height="380" size="small">
           <el-table-column prop="id" label="节点" min-width="100" />
           <el-table-column prop="role" label="角色" min-width="120" />

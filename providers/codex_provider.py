@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 class CodexProvider:
 
     def __init__(self, model=None):
-        self.model = model
+        self.model = None if model == "default" else model
         self.home = Path.home() / ".codex-business"
 
     def invoke(self, prompt):

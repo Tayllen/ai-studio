@@ -115,6 +115,14 @@ class TaskStore:
 
             return cursor.rowcount == 1
 
+    def claim_correction(self, task_id, attempt):
+        """Count the extra model attempt without releasing the in-flight task."""
+        with closing(self.connect()) as conn, conn:
+            return conn.execute("""
+                UPDATE tasks SET attempts = attempts + 1, updated_at = ?
+                WHERE id = ? AND status = 'running' AND attempts = ?
+            """, (datetime.now().isoformat(), task_id, attempt)).rowcount == 1
+
     def set_status(
         self,
         task_id,

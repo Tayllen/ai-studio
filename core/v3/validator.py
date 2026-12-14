@@ -32,6 +32,11 @@ def snapshot(project_path, files):
     }
 
 
+def valid_file_body(filename, raw):
+    # An explicit zero-byte package marker is legal; no other empty files.
+    return bool(raw.strip()) or (not raw and Path(filename).name == '__init__.py')
+
+
 def validate_deliverables(project_path, files):
     errors = []
 
@@ -49,7 +54,7 @@ def validate_deliverables(project_path, files):
             )
             continue
 
-        if not path.read_bytes().strip():
+        if not valid_file_body(filename, path.read_bytes()):
             errors.append(
                 f"空文件: {filename}"
             )

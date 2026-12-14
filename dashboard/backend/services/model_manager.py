@@ -144,6 +144,29 @@ def configuration_lock():
         yield
 
 
+def business_catalog():
+    """Read only non-secret fields from the same CLI inventory as CodexProvider."""
+    path = BUSINESS_HOME / 'models_cache.json'
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 24 * 1024 ** 2:
+            return []
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or not isinstance(data.get('models'), list):
+            return []
+        found = {}
+        for item in data['models']:
+            if not isinstance(item, dict) or item.get('visibility') != 'list' or item.get('supported_in_api') is False:
+                continue
+            model = item.get('slug')
+            if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,119}', model):
+                continue
+            order = item.get('priority')
+            found[model] = order if type(order) is int else 999999
+        return sorted(found, key=lambda name: (found[name], name))
+    except (OSError, ValueError, RecursionError):
+        return []
+
+
 def validate_model(provider, model):
 
     if provider not in SUPPORTED_PROVIDERS:
@@ -159,6 +182,10 @@ def validate_model(provider, model):
         model,
     ):
         raise ValueError("模型名称包含非法字符")
+
+    if provider == 'codex' and re.search(r'(?i)(?:^|/)gpt-6[.]3(?:$|[-.])', model):
+        if model not in business_catalog():
+            raise ValueError('当前 Codex Business 模型目录未列出该 6.3 型号，未更改配置')
 
     if provider == "openrouter":
 

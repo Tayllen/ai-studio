@@ -343,6 +343,11 @@ onUnmounted(() => {
       </p>
 
       <p>尝试次数：{{ selectedTask.attempts }}</p>
+      <p v-if="selectedTask.issue" class="red">
+        {{ selectedTask.issue.message }}
+        <span v-if="selectedTask.issue.line"> · 第 {{ selectedTask.issue.line }} 行</span>
+        <span v-if="selectedTask.issue.column">，第 {{ selectedTask.issue.column }} 列</span>
+      </p>
       <p v-if="selectedTask.elapsed_ms != null">
         就绪等待：{{ selectedTask.wait_ms ?? 0 }} ms · 执行耗时：{{ selectedTask.elapsed_ms }} ms
       </p>

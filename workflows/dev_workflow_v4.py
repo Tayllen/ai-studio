@@ -8,6 +8,7 @@ from langgraph.func import task as graph_task
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from core.v3.generation import GenerationError, RETRYABLE, public_issue
 from core.v3.task_executor import TaskExecutor
 from core.v4.config import MAX_WORKERS
 from core.v4.acceptance import preflight
@@ -39,7 +40,7 @@ def _checked_tasks(store, plan):
     return tasks
 
 
-def _dispatch(store, plan, requirement, router, limit, journal):
+def _dispatch(store, plan, requirement, router, limit, journal, retry_hints):
     """Use LangGraph task futures, not an independent executor or a barrier per DAG level."""
     rows = store.get_tasks()
     done = {t['id'] for t in rows if t['status'] == 'completed'}
@@ -62,7 +63,8 @@ def _dispatch(store, plan, requirement, router, limit, journal):
         try:
             # The executor performs the single atomic claim including dependency checks.
             with observe(journal, node):
-                executor = TaskExecutor(store.root, store, router=router, create_only=True)
+                executor = TaskExecutor(store.root, store, router=router, create_only=True,
+                                        previous_issue=retry_hints.get(name))
                 success = executor.execute(current, plan, requirement)
         except StopWorkflow:
             if journal:
@@ -112,6 +114,7 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
         return conflict
 
     journal = saver = None
+    retry_hints = {}
     if deliver:
         readiness = preflight(plan)
         can_reuse = not (new_release or accept_existing) and all(t['status'] == 'completed' for t in tasks)
@@ -122,6 +125,13 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                              new_release=new_release, accept_existing=accept_existing)
         store.recover_interrupted()
         if retry_failed:
+            # Validated completed nodes keep their hashes and attempt counts. Only reset
+            # failed/blocked tasks; dependent tasks still require a successful parent.
+            for task in tasks:
+                if task['status'] == 'failed':
+                    issue = public_issue(task['error'])
+                    if issue['code'] in RETRYABLE:
+                        retry_hints[task['id']] = GenerationError(issue['code'], issue['line'], issue['column'])
             store.retry_failed_tasks()
     if router is None:
         router = LimitedModelRouter()
@@ -132,7 +142,7 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
         if not action:
             if stage_callback:
                 stage_callback('developing')
-            action = _dispatch(store, plan, requirement, router, max_workers, journal)
+            action = _dispatch(store, plan, requirement, router, max_workers, journal, retry_hints)
         return {'route': action}
 
     def summarize(state: ProjectState):

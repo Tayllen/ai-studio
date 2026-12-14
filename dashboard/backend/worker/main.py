@@ -101,6 +101,7 @@ class Worker:
                     result=result,
                     error=None if result["success"]
                     else {
+                        "generation_failed": "代码生成失败，尚未进入构建和测试。请查看工作流中的节点错误。",
                         "integrity_failed": "交付文件缺失或变更；请查看受影响任务，未自动覆盖",
                         "environment_unavailable": "本地镜像或离线依赖未就绪，请查看验收详情",
                         "verification_incomplete": "未获得有效测试证据，禁止交付",

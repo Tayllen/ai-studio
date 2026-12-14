@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from core.v3.validator import valid_file_body
 from core.v4.workspace_manager import MAX_FILE_BYTES, WorkspaceManager
 
 
@@ -21,7 +22,7 @@ def _file(root, name, complete):
         if path.stat().st_size > MAX_FILE_BYTES:
             return None, 'oversized'
         content = path.read_bytes()
-        if not content.strip():
+        if not valid_file_body(name, content):
             return None, 'empty'
         return hashlib.sha256(content).hexdigest(), None
     except (OSError, RuntimeError, ValueError):

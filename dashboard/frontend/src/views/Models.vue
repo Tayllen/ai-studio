@@ -24,6 +24,8 @@ const agents = ref<any[]>([])
 const original = ref<any[]>([])
 const providers = ref<any[]>([])
 const catalog = ref<any[]>([])
+const codexModels = ref<string[]>([])
+const codex63 = computed(() => codexModels.value.filter(id => /^gpt-6[.]3(?:$|[-.])/.test(id)))
 const backups = ref<any[]>([])
 
 const catalogAvailable = ref(false)
@@ -67,6 +69,7 @@ async function load() {
     )
 
     providers.value = config.providers
+    codexModels.value = config.codex_models || []
 
     catalog.value = models.models
 
@@ -440,11 +443,11 @@ onMounted(load)
 
             </el-select>
 
-            <el-input
-              v-else
-              v-model="row.model"
-              placeholder="default 或受支持的模型ID"
-            />
+            <el-select v-else v-model="row.model" filterable allow-create
+              placeholder="default · Codex 默认模型" style="width:100%">
+              <el-option label="default · Codex 默认模型" value="default" />
+              <el-option v-for="id in codexModels" :key="id" :label="id" :value="id" />
+            </el-select>
 
           </template>
 
@@ -463,8 +466,9 @@ onMounted(load)
 
         已检测到 {{ catalog.length }} 个免费模型选项。
 
-        Codex 的 default 表示使用其默认模型，
-        不保证任意手动输入的模型名称均受账户支持。
+        Codex Business 本地目录列出 {{ codexModels.length }} 个型号。default 使用 CLI 默认模型。
+        <span v-if="codex63.length">可选 6.3：{{ codex63.join('、') }}。</span>
+        <span v-else>当前目录未列出 6.3，未自动切换模型。</span>
 
       </p>
 

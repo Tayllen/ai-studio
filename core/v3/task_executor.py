@@ -5,7 +5,10 @@ import re
 from pathlib import Path
 
 from providers.model_router import ModelRouter
-from core.v4.run_control import StopWorkflow
+from core.v4.run_control import StopWorkflow, boundary, generation_event
+from core.v3.generation import (
+    GenerationError, RETRYABLE, parse_envelope, checked_python,
+)
 
 from core.v3.context_manager import ContextManager
 
@@ -14,7 +17,8 @@ from core.v3.validator import (
     snapshot,
     compare_changes,
     write_if_changed,
-    validate_deliverables
+    validate_deliverables,
+    valid_file_body,
 )
 
 
@@ -36,9 +40,10 @@ class TaskExecutor:
         project_path,
         store,
         router=None,
-        *, create_only=False,
+        *, create_only=False, previous_issue=None,
     ):
         self.create_only = create_only
+        self.previous_issue = previous_issue
 
         self.root = Path(project_path).resolve()
         self.store = store
@@ -53,28 +58,12 @@ class TaskExecutor:
             store
         )
 
-    def parse_response(self, content):
+    def parse_response(self, content, fixes=None):
+        return parse_envelope(content, fixes if fixes is not None else [])
 
-        content = content.strip()
-
-        if content.startswith("```"):
-
-            lines = content.splitlines()
-
-            if lines[-1].strip() == "```":
-                content = "\n".join(lines[1:-1])
-
-        result = json.loads(content)
-
-        if not isinstance(result, dict):
-            raise ValueError("交付结果必须是JSON对象")
-
-        if not isinstance(result.get("files"), list):
-            raise ValueError("缺少files数组")
-
-        return result
-
-    def validate_response(self, task, result):
+    def validate_response(self, task, result, fixes=None):
+        if fixes is None:
+            fixes = []
 
         expected = set(task["deliverables"])
 
@@ -84,14 +73,11 @@ class TaskExecutor:
 
         for item in result["files"]:
 
-            filename = item["path"]
-            content = item["content"]
-
-            if not isinstance(filename, str):
-                raise ValueError("文件路径无效")
-
-            if not isinstance(content, str):
-                raise ValueError("文件内容必须是文本")
+            if not isinstance(item, dict):
+                raise GenerationError('shape')
+            filename, content = item.get('path'), item.get('content')
+            if not isinstance(filename, str) or not isinstance(content, str):
+                raise GenerationError('shape')
 
             path = Path(filename)
 
@@ -117,15 +103,14 @@ class TaskExecutor:
                     f"交付文件重复: {filename}"
                 )
 
-            if not content.strip():
-                raise ValueError(
-                    f"文件内容为空: {filename}"
-                )
-
+            if not valid_file_body(filename, content):
+                raise GenerationError('empty')
             if len(content) > 200000:
-                raise ValueError(
-                    f"文件内容过大: {filename}"
-                )
+                raise GenerationError('size')
+            try:
+                content.encode('utf-8')
+            except UnicodeEncodeError:
+                raise GenerationError('encoding') from None
 
             target = safe_path(
                 self.root,
@@ -147,25 +132,19 @@ class TaskExecutor:
                     "禁止通过链接重定向文件路径"
                 )
 
-            if target.suffix == ".py":
-                compile(
-                    content,
-                    filename,
-                    "exec"
-                )
-
-            if target.suffix == ".json":
-                json.loads(content)
-
+            if target.suffix == '.py':
+                content = checked_python(content, filename, fixes)
+            elif target.suffix == '.json':
+                try:
+                    json.loads(content)
+                except json.JSONDecodeError as exc:
+                    raise GenerationError('file_json', exc.lineno, exc.colno) from None
+                except (ValueError, RecursionError):
+                    raise GenerationError('file_json') from None
             received[filename] = content
 
-        missing = expected - set(received)
-
-        if missing:
-            raise RuntimeError(
-                "缺少交付文件: "
-                + ", ".join(sorted(missing))
-            )
+        if expected != received.keys():
+            raise GenerationError('missing')
 
         return received
 
@@ -188,6 +167,7 @@ class TaskExecutor:
         log_dir.mkdir(parents=True, exist_ok=True)
 
         attempt = task["attempts"] + 1
+        first_attempt = attempt
 
         log_path = log_dir / (
             f"{task_id}_{attempt}.jsonl"
@@ -254,6 +234,7 @@ class TaskExecutor:
 7. 不虚构编译及测试结果。
 8. 只返回合法JSON。
 9. 不要读取账户认证文件或密钥。
+10. content 只使用一层标准 JSON 转义；不要把源码再次编码成字符串。只有 __init__.py 可为空。
 
 返回格式：
 
@@ -271,27 +252,52 @@ class TaskExecutor:
 交付后立即结束当前任务。
 """
 
-            response = self.router.invoke(
-                task["role"],
-                prompt
-            )
+            if task['role'] == 'tester':
+                prompt += ('\n按已审批需求独立推导断言，区分各条规则的门槛和计算顺序。'
+                           '逐项核对边界值及叠加情况，不要照抄实现结果或放宽断言。')
 
-            response_path = log_dir / (
-                f"{task_id}_{attempt}_response.txt"
-            )
+            # A manual retry can refer to the previous safe diagnosis, never its raw reply.
+            hint = self.previous_issue.correction() if self.previous_issue else ''
+            if self.previous_issue:
+                generation_event('manual_retry')
+            while True:
+                try:
+                    response = self.router.invoke(task["role"], prompt + hint)
+                except StopWorkflow:
+                    raise
+                except Exception:
+                    # Auth, quota, timeouts and ambiguous transport failures are NOT replayed.
+                    raise GenerationError('provider') from None
 
-            response_path.write_text(
-                response,
-                encoding="utf-8"
-            )
+                response_path = log_dir / f"{task_id}_{attempt}_response.txt"
+                if isinstance(response, str):
+                    with response_path.open('x', encoding='utf-8', errors='backslashreplace') as out:
+                        out.write(response)
+                fixes = []
+                try:
+                    result = self.parse_response(response, fixes)
+                    files = self.validate_response(task, result, fixes)
+                    break
+                except GenerationError as exc:
+                    if exc.code not in RETRYABLE or attempt != first_attempt:
+                        raise
+                    # Only response validation can get one more call. No target was written.
+                    boundary()
+                    if snapshot(self.root, task['deliverables']) != before:
+                        raise GenerationError('conflict') from None
+                    log('生成校验未通过，限次重试', code=exc.code, line=exc.line, column=exc.column)
+                    if not self.store.claim_correction(task_id, attempt):
+                        raise GenerationError('conflict') from None
+                    attempt += 1
+                    log_path = log_dir / f"{task_id}_{attempt}.jsonl"
+                    hint = exc.correction()
+                    generation_event('retry_' + exc.code)
+                    log('生成纠正开始', attempt=attempt)
 
-            result = self.parse_response(response)
-
-            # 先检查全部交付物，再写入
-            files = self.validate_response(
-                task,
-                result
-            )
+            if fixes:
+                log('生成格式已规范化', fixes=fixes)
+                for fix in dict.fromkeys(fixes):
+                    generation_event(fix)
 
             if snapshot(self.root, task["deliverables"]) != before:
                 raise RuntimeError("生成期间交付文件已被修改，保留现场")
@@ -344,6 +350,8 @@ class TaskExecutor:
                 "changed_files": changed,
                 "deliverable_sha256": after,
                 "validation": "basic_passed",
+                "format_fixes": fixes,
+                "corrective_retries": attempt - first_attempt,
                 "build": "not_executed",
                 "tests": "not_executed"
             }
@@ -374,16 +382,22 @@ class TaskExecutor:
             raise
 
         except Exception as e:
+            if isinstance(e, GenerationError):
+                error = e.marker()
+            elif isinstance(e, PermissionError):
+                error = GenerationError('scope').marker()
+            else:
+                error = str(e)
 
             self.store.set_status(
                 task_id,
                 "failed",
-                error=str(e)
+                error=error
             )
 
             log(
                 "任务失败",
-                error=str(e)
+                error=error
             )
 
             return False

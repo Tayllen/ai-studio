@@ -96,5 +96,64 @@ class DashboardControls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/api/jobs/invalid/workflow')).status_code, 404)
 
 
+    async def test_legacy_generation_errors_are_safe_in_snapshot_and_sse(self):
+        self.store.approve(self.ident)
+        self.store.claim_next()
+        self.store.attach_project(self.ident, self.ident)
+        store = TaskStore(self.base / self.ident)
+        for tid, error in [('T7', "Expecting ':' delimiter: line 7 column 16 (char 6392)"),
+                           ('T8', 'unexpected character after line continuation character (private.py, line 1)'),
+                           ('T9', 'provider returned private credentials /home/private/sample')]:
+            store.add_task({'id': tid, 'role': 'tester', 'title': 'private', 'description': 'private',
+                            'deliverables': ['tests/' + tid + '.py'], 'dependencies': []})
+            store.set_status(tid, 'failed', error=error)
+        with store.session() as db:
+            db.execute('CREATE TABLE lg_checkpoints(thread,ns,cid,step,at_ms,data)')
+        journal = RunJournal(store, {}, 'private', lambda s: None, reviewed={}, new_release=False)
+        journal.finish('generation_failed')
+        self.store.finish(self.ident, False)
+        for suffix in ('/workflow', '/events'):
+            response = await self.client.get(self.route + suffix)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn('private', response.text)
+            data = json.loads(response.text.removeprefix('data: '))['workflow']
+            self.assertEqual([n['issue']['code'] for n in data['nodes']], ['json', 'escapes', 'unknown'])
+            self.assertEqual(data['nodes'][0]['issue']['line'], 7)
+            self.assertEqual(data['nodes'][0]['issue']['column'], 16)
+            self.assertNotIn('raw_error', response.text)
+
+
+class CodexCatalogTests(unittest.TestCase):
+    def setUp(self):
+        from dashboard.backend.services import model_manager
+        self.manager = model_manager
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(model_manager, 'BUSINESS_HOME', self.root))
+        self.cache = self.root / 'models_cache.json'
+
+    def test_unlisted_63_never_writes_or_switches_provider(self):
+        with patch.object(self.manager, 'write_config') as save:
+            with self.assertRaises(ValueError):
+                self.manager.update_models([{'role': 'backend', 'provider': 'codex', 'model': 'gpt-6.3-astra'}])
+            save.assert_not_called()
+        self.assertEqual(self.manager.validate_model('codex', 'default'), 'default')
+        self.assertEqual(self.manager.validate_model('openrouter', 'openrouter/free'), 'openrouter/free')
+        self.cache.write_text('{not json')
+        self.assertEqual(self.manager.business_catalog(), [])
+
+    def test_business_catalog_filters_hidden_and_never_exports_metadata(self):
+        self.cache.write_text(json.dumps({'private': 'private', 'models': [
+            {'slug': 'gpt-6.2-sol', 'priority': 8, 'visibility': 'list'},
+            {'slug': 'gpt-6.3-astra', 'priority': 1, 'visibility': 'list', 'instructions': 'private'},
+            {'slug': 'gpt-6.3-hidden', 'priority': 0, 'visibility': 'hide'},
+            {'slug': 'gpt-6.3-disabled', 'visibility': 'list', 'supported_in_api': False}]}))
+        self.assertEqual(self.manager.business_catalog(), ['gpt-6.3-astra', 'gpt-6.2-sol'])
+        self.assertEqual(self.manager.validate_model('codex', 'gpt-6.3-astra'), 'gpt-6.3-astra')
+        with self.assertRaises(ValueError):
+            self.manager.validate_model('codex', 'gpt-6.3-hidden')
+        with self.assertRaises(ValueError):
+            self.manager.validate_model('codex', 'openai/gpt-6.3-astra')
+
+
 if __name__ == '__main__':
     unittest.main()

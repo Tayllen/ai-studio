@@ -43,6 +43,12 @@ const load = new Function('exports', 'require', 'window', 'EventSource', 'fetch'
 load(compiled, key => { assert(key in imports, key); return imports[key] }, { EventSource: LocalStream }, LocalStream, request)
 async function test() {
   const vm = compiled.default.setup({}, { expose() {} })
+  assert.deepEqual(vm.nodeIssues({ nodes: [
+    { id: 'T7', issue: { message: '格式错误', line: 7, column: 16 } },
+    { id: 'T8', issue: { message: '换行异常', line: 1, column: 0 } },
+    { id: 'T9', status: 'completed' }
+  ] }), ['T7 · 格式错误 · 第 7 行，第 16 列', 'T8 · 换行异常 · 第 1 行'])
+  assert.deepEqual(vm.nodeIssues(null), [])
   vm.jobs.value = [{ ...job }]
   await vm.openDetail(job)
   assert.equal(streams[0].url, '/api/jobs/' + job.id + '/events')

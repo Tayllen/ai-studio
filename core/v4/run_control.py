@@ -8,6 +8,8 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from core.v3.generation import public_issue
+
 
 class StopWorkflow(Exception):
     def __init__(self, action):
@@ -30,11 +32,19 @@ def observe(run, node='repair'):
         _node.reset(node_token)
 
 
+def generation_event(state):
+    run = _observer.get()
+    if run:
+        run.event('generation:' + _node.get(), state)
+
+
 def model_start(provider, model, wait_ms):
     run = _observer.get()
     if run:
         boundary()
-        run.event('model:' + _node.get(), f'{provider}/{model}'[:120], wait_ms=wait_ms)
+        name = model or 'default'
+        label = name if name.startswith(provider + '/') else f'{provider}/{name}'
+        run.event('model:' + _node.get(), label[:120], wait_ms=wait_ms)
 
 
 def boundary(stage=None, node=None):
@@ -159,11 +169,14 @@ def snapshot(root):
         if not row:
             return None
         thread = row['thread']
-        nodes = [dict(t) for t in db.execute('SELECT id,role,status,attempts FROM tasks ORDER BY rowid LIMIT 100')]
+        nodes = [dict(t) for t in db.execute('SELECT id,role,status,attempts,substr(error,1,512) AS raw_error FROM tasks ORDER BY rowid LIMIT 100')]
         timings = {t['node']: dict(t) for t in db.execute('''SELECT e.node,e.at_ms,e.state,e.elapsed_ms,e.wait_ms
             FROM workflow_events e JOIN (SELECT max(seq) AS last FROM workflow_events WHERE thread=?
             AND node LIKE 'task:%' GROUP BY node) n ON n.last=e.seq''', (thread,))}
         for t in nodes:
+            raw = t.pop('raw_error')
+            if t['status'] in ('failed', 'blocked'):
+                t['issue'] = public_issue(raw)
             sample = timings.get('task:' + t['id'])
             if sample:
                 t['elapsed_ms'] = (max(0, now_ms() - sample['at_ms']) if sample['state'] == 'running'

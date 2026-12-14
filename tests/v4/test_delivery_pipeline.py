@@ -79,6 +79,42 @@ class DockerAcceptanceTests(unittest.TestCase):
         self.assertFalse((target / 'source/.v3.lock').exists())
         return target
 
+    def test_recovered_envelope_empty_package_and_reuse(self):
+        # Synthetic model text, not a real user's workspace or model log.
+        tasks = [dict(id='lib', title='source', role='backend', description='source', dependencies=[],
+                      deliverables=['backend/main.py', 'backend/__init__.py']),
+                 dict(id='qa', title='test', role='tester', description='test', dependencies=['lib'],
+                      deliverables=['tests/test_main.py', 'tests/__init__.py'])]
+        job = dict(id='job_0000000000000420', project_id=None, plan={'tasks': tasks}, requirement='test')
+        adapter = development.DevelopmentAdapter()
+        self.root = adapter.initialize_project(job)
+        program = ('import unittest\nfrom backend.main import fee\n'
+                   'class Check(unittest.TestCase):\n'
+                   '    def test_lower(self): self.assertEqual(fee(9899), 800)\n'
+                   '    def test_equal(self): self.assertEqual(fee(9900), 0)\n'
+                   '    def test_upper(self): self.assertEqual(fee(9999), 0)\n')
+        api = json.dumps({'files': [{'path': 'backend/main.py', 'content':
+                                     'def fee(cents): return 0 if cents >= 9900 else 800\n'},
+                                    {'path': 'backend/__init__.py', 'content': ''}]})
+        qa = json.dumps({'files': [{'path': 'tests/test_main.py', 'content': json.dumps(program)[1:-1]},
+                                   {'path': 'tests/__init__.py', 'content': ''}]})
+        qa = qa.replace('}, {', ', "  "}, {', 1)
+        with patch('core.v4.model_limiter.LimitedModelRouter.invoke', side_effect=[api, qa]) as stub:
+            result = adapter.execute(job, self.root)
+            self.assertTrue(result['success'], result.get('status'))
+            destination = Path(result['delivery']['delivery_path'])
+            self.assertTrue(destination.is_relative_to(self.base))
+            self.assertTrue(ArtifactManager().verify(destination))
+            self.assertEqual((destination / 'source/tests/test_main.py').read_text(), program)
+            self.assertEqual((destination / 'source/tests/__init__.py').read_bytes(), b'')
+            self.assertEqual((destination / 'source/backend/__init__.py').read_bytes(), b'')
+            reports = list((self.base / 'logs/tests').glob('*.json'))
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(json.loads(reports[0].read_text())['modules'][0]['test_count'], 3)
+            self.assertTrue(adapter.execute(job, self.root)['success'])
+            self.assertEqual(stub.call_count, 2)
+            self.assertEqual(len(list((self.base / 'logs/tests').glob('*.json'))), 1)
+
     def test_python_wheels_graph_worker_cli_and_release(self):
         files = {'backend/requirements.txt': 'requests==2.32.5\n',
                  'backend/main.py': 'import requests\ndef version(): return requests.__version__\n',
