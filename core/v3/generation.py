@@ -2,6 +2,8 @@
 import json
 import re
 
+from providers.failures import MESSAGES as PROVIDER_MESSAGES, stored_issue
+
 
 MESSAGES = {
     'json': '模型返回的 JSON 格式错误',
@@ -16,7 +18,7 @@ MESSAGES = {
     'size': '模型输出超出大小限制',
     'scope': '交付路径或文件归属校验未通过',
     'conflict': '目标已存在或发生变更，未覆盖',
-    'provider': '模型调用未成功，请检查模型服务和配额',
+    'provider': PROVIDER_MESSAGES['provider'],
     'blocked': '等待失败的上游任务恢复',
     'unknown': '节点执行失败，请查看本机任务日志',
 }
@@ -43,6 +45,9 @@ class GenerationError(ValueError):
 def public_issue(error):
     """Translate only known codes/legacy patterns. Never return raw exception text."""
     text = error[:512] if isinstance(error, str) else ''
+    provider = stored_issue(text)
+    if provider:
+        return provider
     key, line, column = 'unknown', 0, 0
     marker = re.fullmatch(r'gen:([a-z_]{1,24}):(\d{1,7}):(\d{1,7})', text)
     legacy = re.search(r': line (\d{1,7}) column (\d{1,7}) \(char \d+\)$', text)

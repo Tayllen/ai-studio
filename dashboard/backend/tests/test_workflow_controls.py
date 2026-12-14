@@ -103,7 +103,9 @@ class DashboardControls(unittest.IsolatedAsyncioTestCase):
         store = TaskStore(self.base / self.ident)
         for tid, error in [('T7', "Expecting ':' delimiter: line 7 column 16 (char 6392)"),
                            ('T8', 'unexpected character after line continuation character (private.py, line 1)'),
-                           ('T9', 'provider returned private credentials /home/private/sample')]:
+                           ('T9', 'provider returned private credentials /home/private/sample'),
+                           ('T10', 'gen:provider_rate:0:0:openrouter:429'),
+                           ('T11', 'gen:provider:0:0'), ('T12', 'gen:provider_auth:0:0:codex:401')]:
             store.add_task({'id': tid, 'role': 'tester', 'title': 'private', 'description': 'private',
                             'deliverables': ['tests/' + tid + '.py'], 'dependencies': []})
             store.set_status(tid, 'failed', error=error)
@@ -117,10 +119,58 @@ class DashboardControls(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200)
             self.assertNotIn('private', response.text)
             data = json.loads(response.text.removeprefix('data: '))['workflow']
-            self.assertEqual([n['issue']['code'] for n in data['nodes']], ['json', 'escapes', 'unknown'])
+            self.assertEqual([n['issue']['code'] for n in data['nodes']], [
+                'json', 'escapes', 'unknown', 'provider_rate', 'provider', 'provider_auth'])
+            self.assertEqual(data['nodes'][3]['issue']['http_status'], 429)
+            self.assertEqual(data['nodes'][3]['issue']['provider'], 'openrouter')
+            self.assertIn('限流', data['nodes'][3]['issue']['message'])
+            self.assertNotIn('http_status', data['nodes'][4]['issue'])
+            self.assertIn('认证失败', data['nodes'][5]['issue']['message'])
             self.assertEqual(data['nodes'][0]['issue']['line'], 7)
             self.assertEqual(data['nodes'][0]['issue']['column'], 16)
             self.assertNotIn('raw_error', response.text)
+
+
+    async def test_model_picker_auth_busy_queue_backup_and_restore(self):
+        from dashboard.backend.api import models
+        from dashboard.backend.services import model_manager as mm
+        config, backups = self.base/'models.json', self.base/'backups'
+        previous = {role: {'provider': 'codex', 'model': None} for role in mm.ROLES}
+        previous['tester'] = {'provider': 'openrouter', 'model': 'openrouter/free'}
+        config.write_text(json.dumps(previous))
+        for name, value in [('BUSINESS_HOME', self.base), ('MODEL_CONFIG', config), ('BACKUP_DIR', backups),
+                            ('GLOBAL_LOCK', self.base/'lock')]:
+            self.enterContext(patch.object(mm, name, value))
+        self.enterContext(patch.object(mm, 'JobStore', return_value=self.store))
+        self.enterContext(patch.object(models, 'provider_status', return_value=[]))
+        (self.base/'models_cache.json').write_text(json.dumps({'models': [
+            {'slug': 'gpt-6.3-astra', 'visibility': 'list', 'supported_in_api': True},
+            {'slug': 'gpt-6.3-hidden', 'visibility': 'hide'}]}))
+        app = FastAPI()
+        app.include_router(models.router)
+        client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                                 base_url='http://127.0.0.1:7979'))
+        self.assertEqual((await client.get('/api/models')).json()['codex_models'], ['gpt-6.3-astra'])
+        payload = {'agents': [{'role': r, 'provider': 'codex', 'model': 'gpt-6.3-astra'} for r in mm.ROLES]}
+        route = '/api/models/update'
+        self.assertEqual((await client.post(route, json=payload)).status_code, 401)
+        self.assertEqual((await client.post(route, headers=self.headers, json=payload)).status_code, 409)
+        self.assertEqual(json.loads(config.read_text()), previous)
+        self.assertFalse(backups.exists())
+        self.assertTrue(self.store.cancel(self.ident))
+        response = await client.post(route, headers=self.headers, json=payload)
+        self.assertEqual(response.status_code, 200)
+        current = json.loads(config.read_text())
+        self.assertEqual(len(current), 8)
+        self.assertTrue(all(a == {'provider': 'codex', 'model': 'gpt-6.3-astra'} for a in current.values()))
+        backup_id = response.json()['backup_id']
+        self.assertEqual(json.loads((backups/(backup_id+'.json')).read_text()), previous)
+        payload['agents'][0]['model'] = 'gpt-6.3-hidden'
+        self.assertEqual((await client.post(route, headers=self.headers, json=payload)).status_code, 400)
+        self.assertEqual(json.loads(config.read_text()), current)
+        restored = await client.post('/api/models/restore/'+backup_id, headers=self.headers)
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(json.loads(config.read_text()), previous)
 
 
 class CodexCatalogTests(unittest.TestCase):

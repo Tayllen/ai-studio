@@ -1,34 +1,34 @@
 {
   "manager": {
     "provider": "codex",
-    "model": null
+    "model": "gpt-6.3-astra"
   },
   "designer": {
     "provider": "codex",
-    "model": null
+    "model": "gpt-6.3-astra"
   },
   "frontend_app": {
     "provider": "codex",
-    "model": null
+    "model": "gpt-6.3-astra"
   },
   "frontend_web": {
     "provider": "codex",
-    "model": null
+    "model": "gpt-6.3-astra"
   },
   "frontend_h5": {
     "provider": "codex",
-    "model": null
+    "model": "gpt-6.3-astra"
   },
   "frontend_admin": {
     "provider": "codex",
-    "model": null
+    "model": "gpt-6.3-astra"
   },
   "backend": {
     "provider": "codex",
-    "model": null
+    "model": "gpt-6.3-astra"
   },
   "tester": {
-    "provider": "openrouter",
-    "model": "openrouter/free"
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
   }
 }

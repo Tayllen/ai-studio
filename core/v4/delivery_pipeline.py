@@ -7,6 +7,7 @@ from pathlib import Path
 from core.v4.config import ARCHIVE_LOG_DIR
 from core.v4.storage_manager import StorageManager
 from core.v4.repair_engine import RepairEngine
+from providers.failures import stored_issue
 from core.v4.artifact_manager import ArtifactManager
 from core.v4.process_lock import execution_lock
 from core.v4.run_control import StopWorkflow, boundary
@@ -79,6 +80,12 @@ class DeliveryPipeline:
         boundary()
         report.update(repair_report=repair.get("report_path"), repair_status=repair["status"])
         if not repair["success"]:
+            history = repair.get("history") or []
+            if history and isinstance(history[-1], dict):
+                marker = history[-1].get("provider_marker")
+                issue = stored_issue(marker) if isinstance(marker, str) else None
+                if issue:
+                    report["provider_issue"] = issue
             status = repair["status"]
             report["status"] = (status if status in ("environment_unavailable", "verification_incomplete")
                                 else "quality_failed")

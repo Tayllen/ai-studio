@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from providers.model_router import ModelRouter
+from providers.failures import ProviderFailure, from_exception
 from core.v4.run_control import StopWorkflow, boundary, generation_event
 from core.v3.generation import (
     GenerationError, RETRYABLE, parse_envelope, checked_python,
@@ -263,11 +264,11 @@ class TaskExecutor:
             while True:
                 try:
                     response = self.router.invoke(task["role"], prompt + hint)
-                except StopWorkflow:
+                except (StopWorkflow, ProviderFailure):
                     raise
-                except Exception:
-                    # Auth, quota, timeouts and ambiguous transport failures are NOT replayed.
-                    raise GenerationError('provider') from None
+                except Exception as exc:
+                    # Provider failures do not consume a format-correction attempt.
+                    raise from_exception(exc) from None
 
                 response_path = log_dir / f"{task_id}_{attempt}_response.txt"
                 if isinstance(response, str):
@@ -382,7 +383,7 @@ class TaskExecutor:
             raise
 
         except Exception as e:
-            if isinstance(e, GenerationError):
+            if isinstance(e, (GenerationError, ProviderFailure)):
                 error = e.marker()
             elif isinstance(e, PermissionError):
                 error = GenerationError('scope').marker()

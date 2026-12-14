@@ -27,6 +27,9 @@
 - **每次领取至多一次额外模型纠正**。只有结构、缺文件、文本编码、语法等可纠正的生成问题才触发，可能产生用量。重试用同一角色和已审批上下文，附加白名单错误和行列，不附上一次原始回复。两次尝试分开计数和记日志。供应商调用异常、路径或归属违规、文件冲突不由这一层自动重试；暂停和取消信号优先。模型原始回复只存于项目的本地 `logs/tasks/`，不经过节点错误接口返回。
 - `generation_failed` 表示生成阶段失败，不是测试执行失败。「开发任务 → 详情」和「工作流 → 任务详情」可看脱敏错误，旧错误也按已知格式映射。人工重试先校验已完成文件 SHA256，重新调度失败和受阻节点，依赖仍必须满足。失败后人工重试是新线程，暂停后继续沿用旧线程。正式重试会重新请求模型，不从未绑定哈希的历史日志自动写入源码。修复输出格式不代表测试断言正确；必须继续通过构建、有效测试、质量与交付核验，不自动修改测试预期。
 - 「模型管理」列出独立 Codex Business 本地目录中可见的型号。`codex/default` 表示 CLI 自己选择默认模型，不代表已获得实际推理型号；OpenRouter 默认路由显示为 `openrouter/free`。配置指定 6.3 时必须命中 Business 目录中的完整标识，不能使用另一个聊天环境的授权或模型名代替。目录中没有可用型号时保持原配置，目录内容本身也不等价于成功调用。选择供应商及保存仍须操作授权、空闲队列和原有配置备份机制。没有自动调高限流。
+- 本次 `config/models_v3.json` 的 8 个角色（含 `tester`）明确指定 `codex` / `gpt-6.3-astra`。每次新调用读取配置，不复用 OpenClaw 凭据，不自动回退到免费路由。其他机器请先用对应 Business 登录分别核实 CLI 版本、`codex debug models --bundled`、`codex debug models` 和 `GET /api/models`。内置目录不代表账号实际可用；真实验证可能消耗使用额度。网页刷新只读本地 Codex 缓存。
+- 「模型管理 → Agent 模型分配」按供应商展示可搜索下拉菜单。Codex 可以选择 `default` 或本地可见型号；OpenRouter 保留自动路由及免费型号，在线列表异常不阻塞 Codex。历史配置中未列出的型号保留为不可新选的当前值。批量设置只填表，不会自动保存；确认后仅提交有变化的角色。保存和历史恢复均走原有的操作授权、任务状态检查和备份机制。
+- 新的供应商失败只传递白名单类别、供应商及可确认的 HTTP 状态码。区分认证、权限、余额或额度、限流、超时、网络、服务、模型、请求和空响应等原因；429 本身不表示余额耗尽。供应商错误不会触发输出格式纠正。旧 `gen:provider:0:0` 无具体证据，保留通用说明，不追溯猜测；不把供应商异常正文、请求头或 stderr 回传到页面。
 
 ## 运行与恢复
 
@@ -70,12 +73,12 @@
 
 ```sh
 export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
-PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation
+PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures
 .venv/bin/python -B -m dashboard.backend.tests.test_job_store
 .venv/bin/python -B -m tests.v4.test_project_detector
 # Dashboard 的 FastAPI 和 Worker 的 LangGraph 分属不同虚拟环境
 dashboard/.venv/bin/python -B -m unittest -bv dashboard.backend.tests.test_workflow_controls
-(cd dashboard/frontend && node tests/workflow-controls.cjs && node_modules/.bin/vue-tsc -b --force)
+(cd dashboard/frontend && node tests/workflow-controls.cjs && node tests/model-picker.cjs && node_modules/.bin/vue-tsc -b --force)
 # 如需验证打包而不改正式 dist，显式传入独立临时输出目录
 (cd dashboard/frontend && node_modules/.bin/vite build --outDir "$(mktemp -d)/dist")
 # 仅在队列空闲且本机已有 Python、Alpine、Go、PHP 镜像和 requests==2.32.5 wheel 缓存时运行：

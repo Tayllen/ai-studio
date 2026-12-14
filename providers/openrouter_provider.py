@@ -1,32 +1,34 @@
 from core.llm import get_model
+from providers.failures import ProviderFailure, from_exception
 
 
 class OpenRouterProvider:
 
     def __init__(self, model="openrouter/free"):
 
-        self.model = get_model(
-            model_name=model,
-            temperature=0.2
-        )
+        try:
+            self.model = get_model(model_name=model, temperature=0.2)
+        except Exception as exc:
+            if isinstance(exc, ValueError) and exc.args == ('未配置 API Key',):
+                raise ProviderFailure('provider_auth', 'openrouter') from None
+            raise from_exception(exc, 'openrouter') from None
 
     def invoke(self, prompt):
 
         print("[OpenRouter] 开始执行", flush=True)
 
-        response = self.model.invoke(prompt)
+        try:
+            response = self.model.invoke(prompt)
+        except Exception as exc:
+            raise from_exception(exc, 'openrouter') from None
 
-        content = response.content
-
-        if not isinstance(content, str):
-            raise RuntimeError("模型返回非文本内容")
-
-        if not content.strip():
-            raise RuntimeError("模型返回空内容")
+        content = getattr(response, 'content', None)
+        if not isinstance(content, str) or not content.strip():
+            raise ProviderFailure('provider_empty', 'openrouter')
 
         print(
             "[Token]",
-            response.usage_metadata,
+            getattr(response, "usage_metadata", None),
             flush=True
         )
 

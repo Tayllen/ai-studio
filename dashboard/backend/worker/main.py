@@ -9,6 +9,7 @@ from dashboard.backend.services.job_store import JobStore
 from dashboard.backend.worker.development import DevelopmentAdapter
 
 from core.v4.process_lock import execution_lock, GLOBAL_LOCK
+from providers.failures import ProviderFailure
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -102,6 +103,8 @@ class Worker:
                     error=None if result["success"]
                     else {
                         "generation_failed": "代码生成失败，尚未进入构建和测试。请查看工作流中的节点错误。",
+                        "quality_failed": ("自动修复未完成：" + result["provider_issue"]["message"]
+                                           if result.get("provider_issue") else "开发或质量验收未通过"),
                         "integrity_failed": "交付文件缺失或变更；请查看受影响任务，未自动覆盖",
                         "environment_unavailable": "本地镜像或离线依赖未就绪，请查看验收详情",
                         "verification_incomplete": "未获得有效测试证据，禁止交付",
@@ -129,11 +132,8 @@ class Worker:
             self.store.finish(
                 job_id,
                 success=False,
-                error=(
-                    "执行失败: "
-                    + type(error).__name__
-                    + "，请检查本地运行记录"
-                ),
+                error=(str(error) if isinstance(error, ProviderFailure) else
+                       "执行失败: " + type(error).__name__ + "，请检查本地运行记录"),
             )
 
     def run(self):

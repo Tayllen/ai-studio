@@ -10,6 +10,7 @@ from core.v4.config import (
 )
 
 from core.v4.model_limiter import LimitedModelRouter
+from providers.failures import ProviderFailure
 
 from core.v4.quality_gate import QualityGate
 
@@ -484,6 +485,7 @@ class RepairEngine:
                         "attempt": attempt,
                         "status": "repair_error",
                         "error": str(error),
+                        **({"provider_marker": error.marker()} if isinstance(error, ProviderFailure) else {}),
                     })
 
                     break

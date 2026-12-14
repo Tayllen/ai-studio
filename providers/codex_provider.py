@@ -4,6 +4,8 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from providers.failures import ProviderFailure, codex_failure, from_exception
+
 
 class CodexProvider:
 
@@ -46,16 +48,15 @@ class CodexProvider:
 
         with TemporaryDirectory(prefix="studio-codex-") as cwd:
 
-            result = subprocess.run(
-                command,
-                input=prompt,
-                cwd=cwd,
-                env=env,
-                text=True,
-                capture_output=True,
-                timeout=600
-            )
+            try:
+                result = subprocess.run(
+                    command, input=prompt, cwd=cwd, env=env, text=True,
+                    capture_output=True, timeout=600,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise from_exception(exc, 'codex') from None
 
+        last_error = {}
         for line in result.stdout.splitlines():
 
             try:
@@ -63,17 +64,19 @@ class CodexProvider:
             except json.JSONDecodeError:
                 continue
 
+            if not isinstance(event, dict):
+                continue
             event_type = event.get("type")
 
             if event_type == "item.completed":
 
                 item = event.get("item", {})
 
-                if item.get("type") == "agent_message":
+                if isinstance(item, dict) and item.get("type") == "agent_message":
 
                     text = item.get("text", "")
 
-                    if text:
+                    if isinstance(text, str) and text.strip():
                         messages.append(text)
 
             elif event_type == "turn.completed":
@@ -81,19 +84,18 @@ class CodexProvider:
                 completed = True
                 usage = event.get("usage", {})
 
-            elif event_type == "turn.failed":
+            elif event_type == 'error':
+                last_error = event
+            elif event_type == 'turn.failed':
+                failure = codex_failure(event, result.stderr)
+                if failure.code == 'provider' and not failure.status and last_error:
+                    failure = codex_failure(last_error, result.stderr)
+                raise failure
 
-                raise RuntimeError(
-                    "Codex任务失败: " + str(event)
-                )
-
-        if result.returncode != 0:
-            raise RuntimeError(
-                "Codex执行异常: " + result.stderr[-2000:]
-            )
-
-        if not completed or not messages:
-            raise RuntimeError("Codex未正常完成任务")
+        if result.returncode != 0 or not completed:
+            raise codex_failure(last_error, result.stderr)
+        if not messages:
+            raise ProviderFailure('provider_empty', 'codex')
 
         print("[GPT Business] 执行完成", flush=True)
         print("[Token]", usage, flush=True)
