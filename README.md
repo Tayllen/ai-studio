@@ -1,13 +1,27 @@
-# AI Studio V4.2 · LangGraph 深度集成
+# AI Studio V4.3 · 模型并发与交付中心
 
-本地 WSL 单用户环境。`main_v4.py` 和 Dashboard Worker 使用同一条 LangGraph 主图：已审批计划 → SQLite 任务领取和依赖执行 → 文件复核 → 离线构建与测试 → 有限修复 → 交付。`main_v3.py` 是兼容入口，不提供 V4.1 / V4.2 的全部保护。安装依赖以 `pyproject.toml` / `uv.lock` 和 Dashboard 自己的依赖文件为准；当前要求 Python ≥ 3.13、项目 `.venv`、已配置的模型路由、Rootless Docker、D/E 挂载及磁盘余量。配置和限额见 `core/v4/config.py`。
+本地 WSL 单用户环境。`main_v4.py` 和 Dashboard Worker 使用同一条 LangGraph 主图：已审批计划 → SQLite 任务领取和依赖执行 → 文件复核 → 离线构建与测试 → 有限修复 → 交付。`main_v3.py` 是兼容入口，不提供 V4.1–V4.3 的全部保护。安装依赖以 `pyproject.toml` / `uv.lock` 和 Dashboard 自己的依赖文件为准；当前要求 Python ≥ 3.13、项目 `.venv`、已配置的模型路由、Rootless Docker、D/E 挂载及磁盘余量。配置和限额见 `core/v4/config.py`。
+
+## V4.3 模型并发
+
+- 默认上限：LangGraph 同时派发 6 个任务，模型调用全局 3 个，其中 Codex 2 个、OpenRouter 2 个。不是 6 个模型同时运行，也不允许同时占用 2+2 个请求。V4 的规划、开发和修复共享同一进程内的配额池；Worker 与 CLI 仍由执行锁互斥。可执行请求按入队顺序同时取得全局与供应商名额，一个渠道满载不会占住其他渠道的名额。
+- Codex 发生明确的临时限流时降为 1，冷却期内暂停新的 Codex 请求，保留已经在途的请求。默认冷却 60 秒；若错误里有更长的有效整数 `retry_after`（最多 86400 秒），取较长值。冷却后由正常请求探测，成功后逐档恢复，旧的在途成功不能解除新的限流。没有额外探测或自动重发；余额、额度、权限错误不触发此策略。限流状态与计数仅在当前进程内保留，真实可用并发取决于账号与服务端。
+- 「系统设置」可调整三项模型上限，沿用操作密钥、版本校验、备份、执行锁和活动任务检查；单渠道不得超过全局。仅改这三项时，Worker 在空闲轮询、领取下个任务前重读，无需重启；其他启动配置仍需经批准重启相关服务。切勿改写进行中任务的配置。
+- 「模型管理」和「系统设置」的实时面板读取 `GET /api/concurrency`。Worker 原子写入 `dashboard/runtime/model-concurrency.json`，约每秒检查变化、每 4 秒心跳，页面约每 2 秒刷新。超过 8 秒、样本损坏或没有 Worker 时显示不可用，不将失联视作空闲。面板只统计该 Worker，显示生效/配置上限、正在调用数、排队数、当前最久与上次获准时的等待、Codex 冷却与限流次数。不是全账号计量，不包含单独启动的 CLI。
+
+## V4.3 交付中心
+
+- 列表 `GET /api/deliveries` 只读扫描已发布目录和归档报告，不重新运行项目。支持项目搜索、同项目历史版本、复制路径、文件树、构建/测试/修复、实际路由记录及耗时。工作流时长是原线程起止时间差（可能含暂停）；流水线时长是验收至交付的记录。按项目、发布 ID、归档路径及对应版本指纹匹配，缺失值为 `—`，不会借用另一版本的数据。早期工作区外的 CLI 项目仅匹配归档里的原始路径字符串，不打开该路径。
+- **成功率 = 已成功的非复用流水线 / 有效的非复用归档流水线尝试**，含失败，不按项目去重，不含生成阶段尚未进入验收的失败；无样本不显示百分比。历史示例和 CLI 交付也在归档范围内。文件数为清单条目数，不含 `manifest.json` 本身。列表最多处理 512 个版本、8192 个目录条目，归档索引和作业扫描各最多 4096 条；截断或遇到异常报告时提示统计可能不完整。列表仅查元数据，每次最多额外检查 4096 个包内目录项的文件类型、名称与大小；没有发现异常也只标待校验，历史成功率也不代表当前包仍有效。
+- `GET /api/deliveries/{project_id}/{release_id}` 校验文件集合、字节数和 SHA256、验收摘要、适用的源码指纹与独立清单摘要。新交付把清单 SHA256 写到发布记录中。无独立摘要的历史包只证明内部一致性；更早的随机版本没有源码指纹。仅兼容早期清单里精确匹配空摘要的零字节 `source/.v3.lock`。缺包、文件变更、多出缓存文件、危险路径、链接或特殊文件等均会拦截导出。不会改写、清理或补齐原包。
+- 上述版本路径追加 `POST /preview`（JSON `{"path":"source/…"}`）或 `POST /download`（无请求体）。两者每次都要有效的 `X-AI-Studio-Key` 和原有本地 Host/Origin 检查；不要通过 URL、日志或浏览器存储传递密钥。仅允许清单内 UTF-8 文本预览（≤256 KiB）。完整 ZIP 包含清单及其全部文件，校验与打包使用同一次读取，校验成功才发送；单进程最多 4 项同时读取、2 个并发下载，超过 8 MiB 的压缩包会使用临时文件。不要把密钥写进源码；路径过滤不等同于内容脱敏。SHA256 不是签名，无法防止有权限同时改写产物与全部证据的人。
 
 ## V4.2 工作流与控制
 
-- 依旧由原入口规划、人工审批。审批后 `StateGraph` 负责派发、汇总、验收、暂停和终止；生成任务是 LangGraph `@task`，不是独立线程池。按任务逐个完成并释放依赖，不用等同一层所有分支。就绪任务数量受原有 `MAX_WORKERS` 限制，编排节点另占一个执行位；没有提高模型全局或单供应商限额。
+- 依旧由原入口规划、人工审批。审批后 `StateGraph` 负责派发、汇总、验收、暂停和终止；生成任务是 LangGraph `@task`，不是独立线程池。按任务逐个完成并释放依赖，不用等同一层所有分支。就绪任务数量受原有 `MAX_WORKERS` 限制，编排节点另占一个执行位；实际调用再受上述模型限额约束。
 - 每个完整运行使用独立 `thread_id`。`ProjectSaver` 实现同步 `BaseCheckpointSaver`，`durability=sync`；图快照与 pending writes 分别写入现有项目 `tasks.db` 中的 `lg_checkpoints`、`lg_writes`。`workflow_runs` 和 `workflow_events` 保存关联、阶段与节点时间。首次执行自动建表，不用手工迁移。任务表才是业务副作用的依据，检查点不持有需求正文、源码、完整结果或提示词。旧版无记录项目仍可读取。
 - 暂停在独立的 `interrupt()` 节点落盘，继续使用 `Command(resume=...)`，不跳过审批或 V4.1 文件核验。恢复绑定执行入口、方案、需求、复核哈希与发布参数。若进程异常退出，已完成副作用以校验后的任务行为准；并行派发中断时从同一线程重建就绪集合，不按并发完成顺序重放旧结果。验收中暂停会回滚未提交修复，继续时重做验收。控制台的异常中断仍须人工重试；不要直接改数据库。
-- **协作式控制，不是强杀。** 暂停/取消后停止派发，排队等待模型配额的调用在获配额后再次检查；已发出的模型请求或在跑的容器允许安全结束。耗时取决于当前调用。取消保留文件并结束本次运行。已进入 `delivering` 的最终提交不可暂停或取消。规划阶段可以取消，暂停仅适用于已审批项目。
+- **协作式控制，不是强杀。** 暂停/取消后停止派发，排队等待模型配额的调用会定期检查控制状态，在获配额后再次检查；已发出的模型请求或在跑的容器允许安全结束。耗时取决于当前调用。取消保留文件并结束本次运行。已进入 `delivering` 的最终提交不可暂停或取消。规划阶段可以取消，暂停仅适用于已审批项目。
 
 控制台「开发任务 → 详情」通过服务器事件流展示最新进度、节点耗时、就绪等待、配置的路由模型名和限流排队、修复阶段及检查点。服务端每秒检查并推送变更，最近 60 条事件和 20 个检查点；不是逐 Token 推流。操作仍需现有控制密钥。`pause_requested` / `cancel_requested` 仅表示请求已受理，等到 `paused` / `cancelled` 才表示已停。暂停后继续会重新进入已审批队列。原「工作流」画布按既有刷新周期展示项目（含 CLI）的阶段和节点计时。无供应商用量证据时不推算 Token。
 
@@ -73,14 +87,14 @@
 
 ```sh
 export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
-PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures
+PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures test_model_concurrency
 .venv/bin/python -B -m dashboard.backend.tests.test_job_store
 .venv/bin/python -B -m tests.v4.test_project_detector
 # Dashboard 的 FastAPI 和 Worker 的 LangGraph 分属不同虚拟环境
-dashboard/.venv/bin/python -B -m unittest -bv dashboard.backend.tests.test_workflow_controls
-(cd dashboard/frontend && node tests/workflow-controls.cjs && node tests/model-picker.cjs && node_modules/.bin/vue-tsc -b --force)
+dashboard/.venv/bin/python -B -m unittest -bv dashboard.backend.tests.test_workflow_controls dashboard.backend.tests.test_concurrency_settings dashboard.backend.tests.test_delivery_evidence dashboard.backend.tests.test_deliveries
+(cd dashboard/frontend && node tests/workflow-controls.cjs && node tests/model-picker.cjs && node tests/model-concurrency.cjs && node tests/deliveries.cjs && node node_modules/vue-tsc/bin/vue-tsc.js -b --force)
 # 如需验证打包而不改正式 dist，显式传入独立临时输出目录
-(cd dashboard/frontend && node_modules/.bin/vite build --outDir "$(mktemp -d)/dist")
+(cd dashboard/frontend && node node_modules/vite/bin/vite.js build --outDir "$(mktemp -d)/dist")
 # 仅在队列空闲且本机已有 Python、Alpine、Go、PHP 镜像和 requests==2.32.5 wheel 缓存时运行：
 AI_STUDIO_LOCAL_DOCKER=1 .venv/bin/python -B -m unittest -bv tests.v4.test_delivery_pipeline
 ```

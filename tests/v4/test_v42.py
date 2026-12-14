@@ -315,31 +315,29 @@ class ModelQueueControl(unittest.TestCase):
             config = root / 'fixture-model.json'
             config.write_text(json.dumps({'backend': {'provider': 'codex', 'model': 'fixture'}}))
             journal = RunJournal(store, PLAN, 'private', None, reviewed={}, new_release=False)
-            entered, unblock = threading.Event(), threading.Event()
-            class Gate:
-                def __enter__(self):
-                    entered.set()
-                    if not unblock.wait(6):
-                        raise AssertionError('control not received')
-                def __exit__(self, *args):
-                    return False
+            # Exercise the real admission queue, not a mocked semaphore. The waiter
+            # must honour pause before the active call releases its only slot.
+            pool = limiter.ModelPool(dict(limiter.load_config(), MODEL_CODEX_LIMIT=1))
             router, outcome = Mock(), []
             def attempt():
                 with observe(journal, 'task:api'):
                     try:
-                        wf.TaskExecutor(root, store, limiter.LimitedModelRouter(router), create_only=True).execute(
+                        wf.TaskExecutor(root, store, limiter.LimitedModelRouter(router, pool=pool), create_only=True).execute(
                             store.get_tasks()[0], PLAN, 'fixture')
                     except StopWorkflow as stop:
                         outcome.append(stop.action)
-            with patch.object(limiter, 'MODEL_CONFIG', config), patch.dict(limiter.PROVIDER_LIMITS, {'codex': Gate()}):
+            with patch.object(limiter, 'MODEL_CONFIG', config), pool.slot('codex'):
                 worker = threading.Thread(target=attempt)
                 worker.start()
-                try:
-                    self.assertTrue(entered.wait(5))
-                    self.assertTrue(request_cli(root, 'pause'))
-                finally:
-                    unblock.set()
-                    worker.join(8)
+                for _ in range(250):
+                    if pool.snapshot()['codex']['queued']:
+                        break
+                    threading.Event().wait(0.02)
+                self.assertEqual(pool.snapshot()['codex']['queued'], 1)
+                self.assertTrue(request_cli(root, 'pause'))
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(pool.snapshot()['codex']['queued'], 0)
             self.assertFalse(worker.is_alive())
             self.assertEqual(outcome, ['pause'])
             router.invoke.assert_not_called()

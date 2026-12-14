@@ -32,6 +32,11 @@ def observe(run, node='repair'):
         _node.reset(node_token)
 
 
+def current_thread_id():
+    run = _observer.get()
+    return run.thread if run is not None else None
+
+
 def generation_event(state):
     run = _observer.get()
     if run:

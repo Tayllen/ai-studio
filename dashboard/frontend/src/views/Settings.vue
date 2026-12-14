@@ -4,6 +4,7 @@ import {
   ElMessage,
   ElMessageBox
 } from 'element-plus'
+import ModelConcurrency from '../components/ModelConcurrency.vue'
 
 const data = ref<any>(null)
 const config = ref<any>(null)
@@ -12,18 +13,27 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
 const tab = ref('resource')
-const restartRequired = ref(false)
+const settingsUpdated = ref(false)
+const applyHint = 'Worker 空闲后会自动重读模型并发上限，无需重启。其他设置需重启 Worker 和 Dashboard 才能生效。'
+
+const modelLimits = [
+  ['MODEL_GLOBAL_LIMIT', '模型总并发', '个'],
+  ['MODEL_CODEX_LIMIT', 'Codex并发', '个'],
+  ['MODEL_OPENROUTER_LIMIT', 'OpenRouter并发', '个']
+] as const
 
 const groups = [
   {
-    title: 'Agent与模型调度',
+    title: '模型并发上限',
+    hint: '各渠道上限不能超过模型总并发。保存后，Worker 会在空闲时自动重读。',
+    fields: modelLimits
+  },
+  {
+    title: 'Agent与任务调度',
     fields: [
       ['MAX_WORKERS', 'Agent最大并发', '个'],
       ['MAX_QUEUED_TASKS', '资源等待队列', '个'],
-      ['MAX_QUEUED_JOBS', '项目等待队列', '个'],
-      ['MODEL_GLOBAL_LIMIT', '模型总并发', '个'],
-      ['MODEL_CODEX_LIMIT', 'Codex并发', '个'],
-      ['MODEL_OPENROUTER_LIMIT', 'OpenRouter并发', '个']
+      ['MAX_QUEUED_JOBS', '项目等待队列', '个']
     ]
   },
   {
@@ -71,6 +81,19 @@ const changed = computed(() =>
   JSON.stringify(config.value) !==
     JSON.stringify(data.value.config)
 )
+
+const limitError = computed(() => {
+  if (!data.value || !config.value) return ''
+  for (const [id, label] of modelLimits) {
+    const value = config.value[id]
+    const [min, max] = data.value.limits[id]
+    if (!Number.isInteger(value) || value < min || value > max) {
+      return `${label}必须是 ${min} 至 ${max} 之间的整数`
+    }
+    if (value > config.value.MODEL_GLOBAL_LIMIT) return `${label}不能超过模型总并发`
+  }
+  return ''
+})
 
 const roles = computed(() =>
   Object.entries(
@@ -159,10 +182,12 @@ async function load() {
 
 async function save() {
 
+  if (limitError.value) return
+
   try {
 
     await ElMessageBox.confirm(
-      '保存后需要重启Worker和Dashboard才能完整生效。',
+      applyHint,
       '保存系统设置'
     )
 
@@ -183,7 +208,7 @@ async function save() {
       }
     )
 
-    restartRequired.value = true
+    settingsUpdated.value = true
 
     ElMessage.success('配置已保存，原配置已备份')
 
@@ -222,7 +247,7 @@ async function restore(id: string) {
   try {
 
     await ElMessageBox.confirm(
-      '恢复此历史配置？当前配置将自动备份。',
+      '恢复此历史配置？当前配置将自动备份。' + applyHint,
       '恢复系统设置'
     )
 
@@ -241,7 +266,7 @@ async function restore(id: string) {
       }
     )
 
-    restartRequired.value = true
+    settingsUpdated.value = true
 
     ElMessage.success('历史配置已恢复')
 
@@ -305,9 +330,9 @@ function copyRestart() {
     <template v-if="data && config">
 
       <el-alert
-        v-if="restartRequired"
-        title="配置已保存，需要重启服务后完整生效。"
-        type="warning"
+        v-if="settingsUpdated"
+        :title="applyHint"
+        type="info"
         :closable="false"
         show-icon
       />
@@ -358,6 +383,8 @@ function copyRestart() {
 
       </div>
 
+      <ModelConcurrency />
+
       <section class="card section">
 
         <el-tabs v-model="tab">
@@ -374,6 +401,7 @@ function copyRestart() {
             >
 
               <h3>{{ group.title }}</h3>
+              <p v-if="group.hint">{{ group.hint }}</p>
 
               <div
                 v-for="field in group.fields"
@@ -387,6 +415,7 @@ function copyRestart() {
 
                   <el-input-number
                     v-model="config[field[0]!]"
+                    :aria-label="field[1]"
                     :min="data.limits[field[0]!][0]"
                     :max="data.limits[field[0]!][1]"
                     :step="field[2] === 'MiB' ? 512 : 1"
@@ -555,7 +584,7 @@ function copyRestart() {
             <h3>应用系统设置</h3>
 
             <p>
-              确认没有运行中的开发任务后，在WSL执行：
+              {{ applyHint }} 如需重启，确认没有运行中的开发任务后，在 WSL 执行：
             </p>
 
             <pre>systemctl --user restart ai-studio-worker.service ai-studio-dashboard.service</pre>
@@ -615,6 +644,8 @@ function copyRestart() {
 
         </el-tabs>
 
+        <p v-if="limitError" class="red" role="alert">{{ limitError }}</p>
+
         <div class="settings-actions">
 
           <el-button @click="defaults">
@@ -627,7 +658,7 @@ function copyRestart() {
 
           <el-button
             type="primary"
-            :disabled="!changed"
+            :disabled="!changed || !!limitError"
             :loading="saving"
             @click="save"
           >
@@ -721,6 +752,14 @@ function copyRestart() {
   grid-template-columns:repeat(auto-fit,minmax(210px,1fr));
   gap:16px;
   color:#35d6ac;
+}
+
+@media (max-width: 600px) {
+  .settings-header, .setting-row, .settings-actions {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .settings-actions :deep(.el-button + .el-button) { margin-left: 0; }
 }
 
 code, pre {

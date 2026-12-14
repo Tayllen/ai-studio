@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import Resources from './views/Resources.vue'
+import Deliveries from './views/Deliveries.vue'
+import ModelConcurrency from './components/ModelConcurrency.vue'
 import SettingsView from './views/Settings.vue'
 import ModelsView from './views/Models.vue'
 import QualityView from './views/Quality.vue'
@@ -67,7 +69,7 @@ const navigation: {
   { title: 'Token 统计', icon: Layers, enabled: true, page: 'tokens' },
   { title: '模型管理', icon: Layers, enabled: true, page: 'models' },
   { title: '编译与测试', icon: Terminal, enabled: true, page: 'quality' },
-  { title: '交付中心', icon: Package },
+  { title: '交付中心', icon: Package, enabled: true, page: 'deliveries' },
   { title: '系统设置', icon: Settings, enabled: true, page: 'settings' },
 ]
 
@@ -240,7 +242,12 @@ const memoryChart = computed(() =>
 
       <QualityView v-else-if="page === 'quality'" />
 
-      <ModelsView v-else-if="page === 'models'" />
+      <Deliveries v-else-if="page === 'deliveries'" />
+
+      <div v-else-if="page === 'models'">
+        <ModelsView />
+        <ModelConcurrency />
+      </div>
 
       <SettingsView v-else-if="page === 'settings'" />
 

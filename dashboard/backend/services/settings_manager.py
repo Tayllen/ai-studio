@@ -178,7 +178,8 @@ def update_settings(data, expected_revision):
     return {
         "success": True,
         "backup_id": backup_id,
-        "restart_required": True,
+        "restart_required": any(current[k] != value for k, value in data.items()
+                                if k not in {"MODEL_GLOBAL_LIMIT", "MODEL_CODEX_LIMIT", "MODEL_OPENROUTER_LIMIT"}),
     }
 
 

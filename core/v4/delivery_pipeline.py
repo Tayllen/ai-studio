@@ -10,7 +10,7 @@ from core.v4.repair_engine import RepairEngine
 from providers.failures import stored_issue
 from core.v4.artifact_manager import ArtifactManager
 from core.v4.process_lock import execution_lock
-from core.v4.run_control import StopWorkflow, boundary
+from core.v4.run_control import StopWorkflow, boundary, current_thread_id
 
 
 class DeliveryPipeline:
@@ -107,6 +107,8 @@ class DeliveryPipeline:
         started = time.monotonic()
         root = Path(project_path).resolve()
         report = {"project": str(root), "success": False, "status": "pending"}
+        if thread := current_thread_id():
+            report["thread_id"] = thread
         try:
             self.storage.check_ready()
             lock = self.artifacts.project_dir(root) / ".delivery.lock"

@@ -10,6 +10,9 @@ from dashboard.backend.worker.development import DevelopmentAdapter
 
 from core.v4.process_lock import execution_lock, GLOBAL_LOCK
 from providers.failures import ProviderFailure
+from core.v4.model_limiter import POOL
+from core.v4.model_metrics import report_metrics
+from core.v4.system_config import load_config
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -162,6 +165,8 @@ class Worker:
                     if STOP_REQUESTED:
                         break
 
+                    # Same lock as settings saves; no limit changes mid-job.
+                    POOL.configure(load_config())
                     job = self.store.claim_next()
 
                     if job is not None:
@@ -219,7 +224,8 @@ def main():
                 "已有AI Studio Worker正在运行"
             )
 
-        Worker().run()
+        with report_metrics(POOL):
+            Worker().run()
 
 
 if __name__ == "__main__":

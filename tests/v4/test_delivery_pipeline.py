@@ -12,6 +12,7 @@ from core.v4.delivery_pipeline import DeliveryPipeline
 from core.v4.process_lock import execution_lock
 from core.v4.sandbox import DockerSandbox
 from core.v4.task_store import TaskStore
+from dashboard.backend.services.deliveries import DeliveryCatalog
 from dashboard.backend.worker import development
 import main_v4
 
@@ -105,6 +106,15 @@ class DockerAcceptanceTests(unittest.TestCase):
             destination = Path(result['delivery']['delivery_path'])
             self.assertTrue(destination.is_relative_to(self.base))
             self.assertTrue(ArtifactManager().verify(destination))
+            catalog = DeliveryCatalog(artifacts=self.base / 'artifacts', workspace=self.base / 'projects',
+                                      jobs=self.base / 'no-jobs.db', logs=self.base / 'logs')
+            detail = catalog.detail(self.root.name, destination.name)
+            self.assertEqual(detail['integrity'], 'verified')
+            self.assertEqual(detail['issues'], [])
+            self.assertEqual(detail['test_count'], 3)
+            self.assertTrue(detail['thread_id'])
+            self.assertEqual(detail['thread_id'], result['thread_id'])
+            self.assertEqual(detail['manifest_sha256'], hashlib.sha256((destination / 'manifest.json').read_bytes()).hexdigest())
             self.assertEqual((destination / 'source/tests/test_main.py').read_text(), program)
             self.assertEqual((destination / 'source/tests/__init__.py').read_bytes(), b'')
             self.assertEqual((destination / 'source/backend/__init__.py').read_bytes(), b'')

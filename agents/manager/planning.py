@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from providers.model_router import ModelRouter
+from core.v4.model_limiter import LimitedModelRouter
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class ManagerPlanner:
 
     def __init__(self):
-        self.router = ModelRouter()
+        self.router = LimitedModelRouter()
 
     def plan(self, requirement, *, acceptance=None):
 

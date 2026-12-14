@@ -28,10 +28,13 @@ def _status(value):
 
 
 class ProviderFailure(RuntimeError):
-    def __init__(self, code='provider', provider='unknown', status=0):
+    def __init__(self, code='provider', provider='unknown', status=0, *, retry_after=0):
         self.code = code if code in MESSAGES else 'provider'
         self.provider = provider if provider in NAMES else 'unknown'
         self.status = _status(status)
+        # Keep only bounded numeric metadata locally, never headers or response text.
+        self.retry_after = (retry_after if type(retry_after) is int and
+                            0 < retry_after <= 86400 and self.code == 'provider_rate' else 0)
         parts = [NAMES[self.provider], f'HTTP {self.status}' if self.status else '', MESSAGES[self.code]]
         super().__init__(' · '.join(part for part in parts if part))
 
@@ -144,6 +147,12 @@ def codex_failure(event, stderr=''):
     for text in (hint, stderr[-2048:] if isinstance(stderr, str) else ''):
         match = re.search(r'\b(?:HTTP(?:/[0-9.]+)?|(?:unexpected )?status(?: code)?)[: =]+([45][0-9]{2})\b', text, re.I)
         result = _classify('codex', status or (_status(match[1]) if match else 0), codes, text)
+        if result.code == 'provider_rate':
+            seconds = next((int(str(v)) for field in fields for k in
+                            ('retry_after', 'retryAfter', 'retry_after_seconds')
+                            if type(v := field.get(k)) in (str, int) and re.fullmatch('[0-9]{1,5}', str(v))
+                            and 0 < int(str(v)) <= 86400), 0)
+            return ProviderFailure(result.code, 'codex', result.status, retry_after=seconds)
         if result.code != 'provider' or result.status:
             return result
     return ProviderFailure(provider='codex')

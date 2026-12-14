@@ -3,6 +3,7 @@ import subprocess
 from fastapi import FastAPI
 
 from fastapi.responses import FileResponse
+from core.v4.model_metrics import read_metrics
 
 from fastapi.staticfiles import StaticFiles
 
@@ -59,6 +60,11 @@ def health():
         "version": APP_VERSION,
         "port": 7979,
     }
+
+
+@app.get("/api/concurrency")
+def concurrency():
+    return read_metrics()
 
 
 @app.get("/api/system")
@@ -243,3 +249,8 @@ from dashboard.backend.api.settings import (
 )
 
 app.include_router(settings_router)
+
+
+from dashboard.backend.api.deliveries import router as deliveries_router
+
+app.include_router(deliveries_router)

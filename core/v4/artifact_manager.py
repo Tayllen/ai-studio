@@ -100,7 +100,8 @@ class ArtifactManager:
 
     def _validate_release(self, target, source, hashes, *, reused):
         self.verify(target)
-        manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+        manifest_bytes = (target / "manifest.json").read_bytes()
+        manifest = json.loads(manifest_bytes)
         summary = json.loads((target / "reports/repair_report.json").read_text(encoding="utf-8"))
         fingerprint = self.workspace.fingerprint(hashes)
         expected = {"source/" + name: digest for name, digest in hashes.items()}
@@ -119,6 +120,7 @@ class ArtifactManager:
             raise RuntimeError("交付期间源文件发生变化")
         return {"success": True, "status": "delivered", "project_id": source.name,
                 "release_id": target.name, "delivery_path": str(target), "reused": reused,
+                "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
                 "source_sha256": fingerprint, "files": manifest["total_files"],
                 "bytes": manifest["total_bytes"]}
 
