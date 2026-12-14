@@ -6,6 +6,7 @@ from pathlib import Path
 
 from core.v4.config import ARCHIVE_LOG_DIR
 from core.v4.storage_manager import StorageManager
+from core.v4.requirement_gate import approved_rules
 from core.v4.repair_engine import RepairEngine
 from providers.failures import stored_issue
 from core.v4.artifact_manager import ArtifactManager
@@ -18,13 +19,14 @@ class DeliveryPipeline:
     def __init__(
         self,
         repair_engine=None,
-        *, expected_outputs=None,
+        *, expected_outputs=None, approved_requirement=None,
     ):
 
         self.storage = StorageManager()
 
         self.repair = repair_engine
         self.expected_outputs = expected_outputs or {}
+        self.approved_requirement = approved_requirement
 
         self.artifacts = ArtifactManager()
 
@@ -62,6 +64,7 @@ class DeliveryPipeline:
         before = self.artifacts.workspace.hashes(root)
         if not before or any(before.get(k) != v for k, v in self.expected_outputs.items()):
             raise RuntimeError("交付文件与汇总阶段不一致")
+        approved_rules(root, before, expected=self.approved_requirement)
         if not (new_release or revalidate):
             cached = self.artifacts.lookup(root, before)
             if cached is not None:
@@ -79,6 +82,9 @@ class DeliveryPipeline:
         repair = self.repair.run(root)
         boundary()
         report.update(repair_report=repair.get("report_path"), repair_status=repair["status"])
+        quality = repair.get("quality") or repair.get("quality_before_rollback") or {}
+        if quality.get("test_policy") is not None:
+            report["test_policy"] = quality["test_policy"]
         if not repair["success"]:
             history = repair.get("history") or []
             if history and isinstance(history[-1], dict):

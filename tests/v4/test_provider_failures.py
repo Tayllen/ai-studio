@@ -179,6 +179,7 @@ class FailureTests(unittest.TestCase):
         pipeline.artifacts = Mock()
         pipeline.artifacts.workspace.hashes.return_value = {'a.py': 'digest'}
         pipeline.expected_outputs = {}
+        pipeline.approved_requirement = None  # No approved project in this standalone repair fixture.
         pipeline.repair = Mock()
         pipeline.repair.run.return_value = {'status': 'repair_failed', 'success': False,
             'history': [{'provider_marker': 'gen:provider_rate:0:0:codex:429', 'error': SECRET}]}

@@ -4,6 +4,7 @@ from subprocess import TimeoutExpired
 
 from core.v4.build_registry import BUILD_REGISTRY
 from core.v4.image_manager import ImageManager
+from core.v4.requirement_gate import rules_for
 from core.v4.image_registry import IMAGE_REGISTRY
 from core.v4.project_detector import PROJECT_MARKERS
 from core.v4.test_registry import TEST_REGISTRY
@@ -112,4 +113,7 @@ def plan_project(requirement):
     available = inventory()
     plan = ManagerPlanner().plan(requirement, acceptance=available)
     plan["acceptance"] = preflight(plan, available)
+    rules = rules_for(requirement)
+    if rules:
+        plan["acceptance"]["test_policy"] = rules
     return plan

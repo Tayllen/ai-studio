@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Browser evidence (fixture-only, never committed)
+/test-results/
+/playwright-report/

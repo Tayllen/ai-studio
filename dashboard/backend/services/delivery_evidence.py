@@ -139,8 +139,8 @@ class Evidence:
             raise ValueError('missing delivery')
         release = _safe(delivery.get('release_id'))
         sha = delivery.get('source_sha256')
-        if (not release or not RELEASE.fullmatch(release) or not PROJECT.fullmatch(project)
-                or sha != (release.split('_')[2] if release.startswith('release_v41_') else None)
+        match = RELEASE.fullmatch(release) if release else None
+        if (not match or not PROJECT.fullmatch(project) or sha != match['sha']
                 or data.get('project', str(self.workspace / project)) != (root or str(self.workspace / project))
                 or delivery.get('delivery_path') != str(self.artifacts / project / release)
                 or any(row.get('project_id', project) != project or row.get('success', True) is not True

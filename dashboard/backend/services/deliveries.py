@@ -94,8 +94,8 @@ class DeliveryCatalog:
     def _inspect(self, project, release, *, full, archive=None, preview=None, budget=None):
         if not _valid(project, release):
             raise UnknownRelease
-        legacy = not release.startswith('release_v41_')
-        source = None if legacy else release.split('_')[2]
+        source = RELEASE.fullmatch(release)['sha']
+        legacy = source is None
         row = self.evidence.for_release(project, release, source, workflow=full)
         row.update(project_id=project, release_id=release, created_at=None, total_files=None,
                    total_bytes=None, integrity='invalid', legacy=legacy, build_passed=None,

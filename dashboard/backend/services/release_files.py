@@ -10,9 +10,10 @@ from datetime import datetime
 from pathlib import Path
 
 from core.v4.workspace_manager import MAX_FILE_BYTES, MAX_FILES, MAX_PROJECT_BYTES, WorkspaceManager
+from core.v4.requirement_gate import MAX_REQUIREMENT_BYTES, REQUIREMENT, rules_for, valid_proof
 
 PROJECT = re.compile(r'[a-zA-Z0-9_-]{1,128}')
-RELEASE = re.compile(r'release_(?:[a-f0-9]{12}|v41_[a-f0-9]{64}(?:_[a-f0-9]{12})?)')
+RELEASE = re.compile(r'release_(?:[a-f0-9]{12}|(?P<policy>v41|v44)_(?P<sha>[a-f0-9]{64})(?:_[a-f0-9]{12})?)')
 DIGEST = re.compile(r'[a-f0-9]{64}')
 EMPTY_SHA = hashlib.sha256(b'').hexdigest()
 MANIFEST = 'manifest.json'
@@ -158,7 +159,10 @@ class ReleaseFiles:
         self.raw = _read(fd, MANIFEST, MAX_MANIFEST)
         self.digest = hashlib.sha256(self.raw).hexdigest()
         data = _object(self.raw)
-        self.legacy = not release_id.startswith('release_v41_')
+        match = RELEASE.fullmatch(release_id)
+        _require(match, '非法交付版本')
+        policy = match['policy']
+        self.legacy = policy is None
         keys = {'created_at', 'total_files', 'total_bytes', 'files'}
         if not self.legacy:
             keys |= {'project_id', 'release_id', 'policy', 'source_sha256'}
@@ -197,9 +201,9 @@ class ReleaseFiles:
         self.source_sha256 = None
         if not self.legacy:
             self.source_sha256 = WorkspaceManager.fingerprint(hashes)
-            _require(data['policy'] == 'v41' and data['project_id'] == project_id and
+            _require(data['policy'] == policy and data['project_id'] == project_id and
                      data['release_id'] == release_id and data['source_sha256'] == self.source_sha256 and
-                     release_id.split('_')[2] == self.source_sha256, '项目、版本或源码指纹不匹配')
+                     match['sha'] == self.source_sha256, '项目、版本或源码指纹不匹配')
         self.names = names
         self.sizes = {entry['path']: entry['bytes'] for entry in self.files}
         self.sizes[MANIFEST] = len(self.raw)
@@ -212,12 +216,24 @@ class ReleaseFiles:
                        'tests_passed', 'build_modules', 'test_modules'}
         if not self.legacy:
             report_keys.add('source_sha256')
+        if policy == 'v44':
+            report_keys.add('test_policy')
+            _require(REQUIREMENT in hashes, '缺少验收需求')
+            raw = _read(fd, 'source/' + REQUIREMENT, MAX_REQUIREMENT_BYTES)
+            _require(hashlib.sha256(raw).hexdigest() == hashes[REQUIREMENT], '验收需求已变更')
+            try:
+                rules = rules_for(raw.decode('utf-8'))
+            except UnicodeDecodeError:
+                raise InvalidRelease('验收需求编码无效') from None
+            _require(valid_proof(report.get('test_policy'), rules), '需求测试门槛证据不匹配')
         _require(set(report) == report_keys and report.get('source_sha256') == self.source_sha256 and
                  report.get('quality_status') == 'passed' and report.get('build_passed') is True and
                  report.get('tests_passed') is True and type(report.get('repair_attempts')) is int and
                  report['repair_attempts'] >= 0 and all(type(report.get(k)) is int and report[k] >= 1
                      for k in ('build_modules', 'test_modules')), '验收摘要不匹配或验收未通过')
         self.verdict = {k: report[k] for k in ('quality_status', 'build_passed', 'tests_passed', 'repair_attempts')}
+        if policy == 'v44':
+            self.verdict['test_policy'] = report['test_policy']
 
     def check_members(self, budget=None):
         """Cheap stat-only checks may find problems, but never certify a package."""

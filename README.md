@@ -1,6 +1,14 @@
-# AI Studio V4.3 · 模型并发与交付中心
+# AI Studio · V4.4 开发中（V4.3 基线）
 
 本地 WSL 单用户环境。`main_v4.py` 和 Dashboard Worker 使用同一条 LangGraph 主图：已审批计划 → SQLite 任务领取和依赖执行 → 文件复核 → 离线构建与测试 → 有限修复 → 交付。`main_v3.py` 是兼容入口，不提供 V4.1–V4.3 的全部保护。安装依赖以 `pyproject.toml` / `uv.lock` 和 Dashboard 自己的依赖文件为准；当前要求 Python ≥ 3.13、项目 `.venv`、已配置的模型路由、Rootless Docker、D/E 挂载及磁盘余量。配置和限额见 `core/v4/config.py`。
+
+## V4.4 第一阶段 · 明确的测试门槛
+
+- 在原始需求中明确写出项目级约束，例如「编写至少 20 个有效测试用例。禁止跳过测试。」。规划阶段把识别到的结果放在 `acceptance.test_policy`，审批前请核对。未命中此有限语法不代表已理解其他描述；复杂、分模块或多个不同下限等已识别的歧义情况不自动判为通过。当前不是通用自然语言验收器，不验证每条业务需求、代码覆盖率或断言是否充分。
+- 使用审批输入及本次 `docs/requirements.md`，不以生成模型给出的统计为准。当前严格证据支持 Python 与静态网页合同的 Python 3.13 `unittest -v`，以成功退出、逐条 `ok`/`skipped` 和结尾汇总交叉核对；仅计入实际通过数。无跳过禁令时跳过的用例不计入最低通过数。禁止跳过时即使通过数达标，额外跳过一条也会阻断。非标准输出、复杂子测试、expected failures、超长或被截断的结果及暂不支持的技术栈，在需要严格证据时不能代为推断。文本核对不能证明一份完整伪造的测试输出是真实的。
+- 构建、测试原有失败分类不变。测试进程成功但门槛未通过或证据不足时为 `verification_incomplete`，不进入模型修复，不允许交付。Dashboard「编译与测试 → 质量验收 → 查看详情」展示该次报告的门槛与原因，旧记录不补造。门槛与结果写入对应验收报告；交付摘要只保存结构化数值和判断，不附测试正文。
+- 有明确门槛的项目需要 `release_v44_<源码指纹>` 证据，不能用历史 `v41` 包替代。新验收、复用与授权导出均检查门槛。原有历史包保留且只读展示，不能据此推断已通过新门槛。无对应约束时沿用原有 `v41` 验收命名空间。
+- Dashboard 的 Playwright 入口及 Linux 运行库说明见 [前端测试说明](dashboard/frontend/README.md)。`pnpm run test:browser:check` 不启动浏览器，`pnpm run test:browser` 才进行真实 Chromium 点击；两者均不请求生产后台。前端模拟响应不替代后端测试，亦不用于运行未受信任的生成项目。
 
 ## V4.3 模型并发
 
@@ -61,8 +69,8 @@
 - `integrity_failed`：查看 `issues` 和 `affected_tasks`（包括传递下游）。任务的 `result.deliverable_sha256` 基于文件原始字节。优先从可信备份恢复。不要删除任务库来绕过检查。
 - `--accept-existing` 仅用于逐一审核过的**已完成**文件，包括旧项目无哈希记录。只接受本次检查到的精确内容，强制重验，通过后才更新基线；不会强制重复发布。缺失、非法空文件、链接、损坏的记录不能直接确认。未完成任务如有残留文件，先手工备份并移出目标路径再恢复。
 - `environment_unavailable`：检查 `acceptance.blockers`、构建/测试报告中的镜像、依赖清单及本地缓存。`verification_incomplete`：补充可执行测试或可解析的测试结果。两者都不应靠 AI 改业务代码解决。普通代码失败可进入修复，改后再次构建、测试；回滚发现外部变更会保留现场。断电时不保证跨文件和 SQLite 的原子事务，恢复检查会拦住不一致的内容。
-- 默认依据项目 ID、验收策略命名空间 `v41`、可交付相对路径及文件 SHA256 的稳定指纹识别同一版本。包括 `docs/`、源码、依赖清单及测试；忽略任务库、运行锁、日志、常见凭据、依赖及构建缓存和链接，完整清单见 `WorkspaceManager`。不要把密钥写入源码或需求文档。
-- 普通恢复先验证任务文件，再校验已交付清单、源文件指纹与验收摘要；验证成功可在缺少镜像时复用，不再构建、修复或另建版本。损坏的同指纹版本会阻断，先保留现场并手工检查；不要覆盖历史产物。旧 V4 随机版本保留，不当作可复用证据。首次通过后建立 `release_v41_<指纹>`；`--new-release` 强制重验，同指纹已存在时另建带随机后缀的版本，普通恢复仍指向标准版本。更换工具链后若要重新验收，请显式重发。
+- 默认依据项目 ID、验收策略命名空间（`v41` 或显式门槛的 `v44`）、可交付相对路径及文件 SHA256 的稳定指纹识别同一版本。包括 `docs/`、源码、依赖清单及测试；忽略任务库、运行锁、日志、常见凭据、依赖及构建缓存和链接，完整清单见 `WorkspaceManager`。不要把密钥写入源码或需求文档。
+- 普通恢复先验证任务文件，再校验已交付清单、源文件指纹与验收摘要；验证成功可在缺少镜像时复用，不再构建、修复或另建版本。损坏的同指纹版本会阻断，先保留现场并手工检查；不要覆盖历史产物。旧 V4 随机版本保留，不当作可复用证据。首次通过后建立 `release_<策略>_<指纹>`；`--new-release` 强制重验，同指纹已存在时另建带随机后缀的版本，普通恢复仍指向标准版本。更换工具链后若要重新验收，请显式重发。
 - 产物位于 `/mnt/e/AI-Agent/artifacts/<项目>/release_*/`，含 `source/`、`reports/repair_report.json`、`manifest.json` 及 `DELIVERY.md`。这是**源代码交付**，不是生产部署或原生安装包。SHA256 用于检测不一致，不是对抗可重写全部文件者的数字签名。常驻 Worker 需另行获准并在空闲时重启才能加载新代码。
 
 ## 验收环境
@@ -87,12 +95,12 @@
 
 ```sh
 export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
-PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures test_model_concurrency
+PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures test_model_concurrency test_unittest_evidence test_requirement_gate
 .venv/bin/python -B -m dashboard.backend.tests.test_job_store
 .venv/bin/python -B -m tests.v4.test_project_detector
 # Dashboard 的 FastAPI 和 Worker 的 LangGraph 分属不同虚拟环境
 dashboard/.venv/bin/python -B -m unittest -bv dashboard.backend.tests.test_workflow_controls dashboard.backend.tests.test_concurrency_settings dashboard.backend.tests.test_delivery_evidence dashboard.backend.tests.test_deliveries
-(cd dashboard/frontend && node tests/workflow-controls.cjs && node tests/model-picker.cjs && node tests/model-concurrency.cjs && node tests/deliveries.cjs && node node_modules/vue-tsc/bin/vue-tsc.js -b --force)
+(cd dashboard/frontend && node tests/workflow-controls.cjs && node tests/model-picker.cjs && node tests/model-concurrency.cjs && node tests/deliveries.cjs && node tests/test-policy.cjs && node node_modules/vue-tsc/bin/vue-tsc.js -b --force)
 # 如需验证打包而不改正式 dist，显式传入独立临时输出目录
 (cd dashboard/frontend && node node_modules/vite/bin/vite.js build --outDir "$(mktemp -d)/dist")
 # 仅在队列空闲且本机已有 Python、Alpine、Go、PHP 镜像和 requests==2.32.5 wheel 缓存时运行：

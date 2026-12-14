@@ -7,6 +7,7 @@ from pathlib import Path
 from core.v4.config import ARCHIVE_LOG_DIR
 from core.v4.build_engine import BuildEngine
 from core.v4.test_engine import TestEngine
+from core.v4.requirement_gate import approved_rules, evaluate
 
 
 def missing_environment(report):
@@ -69,6 +70,9 @@ class QualityGate:
         tests = self.tester.test_project(root)
 
         report["tests"] = tests
+        rules = approved_rules(root)
+        if rules:
+            report["test_policy"] = evaluate(rules, tests)
 
         if not tests["success"]:
 
@@ -79,6 +83,11 @@ class QualityGate:
             else:
                 report["status"] = "test_failed" if tests["failed"] else "verification_incomplete"
 
+            return self.save(report, started)
+
+        if rules and report["test_policy"]["status"] != "passed":
+            # Incomplete evidence is not a business-code defect. Never send it to AI repair.
+            report["status"] = "verification_incomplete"
             return self.save(report, started)
 
         report["status"] = "passed"

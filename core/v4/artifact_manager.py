@@ -9,11 +9,18 @@ from pathlib import Path
 
 from core.v4.config import ARTIFACT_DIR
 from core.v4.workspace_manager import WorkspaceManager
+from core.v4.requirement_gate import approved_rules, evaluate, valid_proof
 from core.v4.storage_manager import StorageManager
 
 
-# Bump this namespace whenever acceptance semantics invalidate earlier deliveries.
+# Old releases remain intact. A project with explicit evidence requirements
+# must never reuse an otherwise identical previous-policy artifact.
 POLICY = "v41"
+STRICT_POLICY = "v44"
+
+
+def policy_for(rules):
+    return STRICT_POLICY if rules is not None else POLICY
 
 
 class ArtifactManager:
@@ -106,7 +113,11 @@ class ArtifactManager:
         fingerprint = self.workspace.fingerprint(hashes)
         expected = {"source/" + name: digest for name, digest in hashes.items()}
         actual = {item["path"]: item["sha256"] for item in manifest["files"]}
-        if (manifest.get("policy") != POLICY or manifest.get("project_id") != source.name
+        rules = approved_rules(source, hashes)
+        if (rules and not valid_proof(summary.get("test_policy"), rules)) or (
+                not rules and "test_policy" in summary):
+            raise RuntimeError("交付包缺少匹配的需求测试门槛证据")
+        if (manifest.get("policy") != policy_for(rules) or manifest.get("project_id") != source.name
                 or manifest.get("release_id") != target.name
                 or manifest.get("source_sha256") != fingerprint or not hashes
                 or set(actual) != set(expected) | {"reports/repair_report.json", "DELIVERY.md"}
@@ -125,7 +136,8 @@ class ArtifactManager:
                 "bytes": manifest["total_bytes"]}
 
     def canonical(self, source, hashes):
-        return self.project_dir(source) / f"release_{POLICY}_{self.workspace.fingerprint(hashes)}"
+        policy = policy_for(approved_rules(source, hashes))
+        return self.project_dir(source) / f"release_{policy}_{self.workspace.fingerprint(hashes)}"
 
     def lookup(self, source, hashes):
         target = self.canonical(source, hashes)
@@ -147,6 +159,12 @@ class ArtifactManager:
         if not hashes or self.workspace.hashes(source) != hashes:
             raise RuntimeError("项目为空或验收后源文件发生变化")
         target = self.canonical(source, hashes)
+        rules = approved_rules(source, hashes)
+        proof = quality.get("test_policy")
+        if rules and (not valid_proof(proof, rules) or proof != evaluate(rules, quality["tests"])):
+            raise RuntimeError("需求测试门槛未通过或证据与测试报告不一致")
+        if rules is None and proof is not None:
+            raise RuntimeError("验收门槛与项目需求不一致")
         if target.exists() or target.is_symlink():
             if not new_release:
                 return self.lookup(source, hashes)
@@ -166,13 +184,15 @@ class ArtifactManager:
                        "source_sha256": fingerprint, "quality_status": quality["status"],
                        "build_passed": True, "tests_passed": True,
                        "build_modules": quality["build"]["passed"], "test_modules": quality["tests"]["passed"]}
+            if rules:
+                summary["test_policy"] = proof
             (reports / "repair_report.json").write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             (staging / "DELIVERY.md").write_text(
-                f"# AI Studio V4.1 Delivery\n\n项目编号：{source.name}\n\n交付版本：{target.name}\n\n"
+                f"# AI Studio {'V4.4' if rules else 'V4.1'} Delivery\n\n项目编号：{source.name}\n\n交付版本：{target.name}\n\n"
                 f"构建状态：通过\n\n测试状态：通过\n\n源码 SHA256：{fingerprint}\n", encoding="utf-8")
             manifest = self.create_manifest(staging)
-            manifest.update(policy=POLICY, project_id=source.name, release_id=target.name,
+            manifest.update(policy=policy_for(rules), project_id=source.name, release_id=target.name,
                             source_sha256=fingerprint)
             (staging / "manifest.json").write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")

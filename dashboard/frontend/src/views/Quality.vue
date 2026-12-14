@@ -2,6 +2,7 @@
 import {
   ref,
   computed,
+  watch,
   onMounted,
   onUnmounted
 } from 'vue'
@@ -17,6 +18,7 @@ import {
 } from 'lucide-vue-next'
 
 import { api } from '../services/api'
+import TestPolicy from '../components/TestPolicy.vue'
 
 const projects = ref<any[]>([])
 const selected = ref('')
@@ -69,12 +71,21 @@ const modules = computed<any[]>(() => {
   return Array.isArray(value) ? value : []
 })
 
+// Policy evidence has a dedicated, allowlisted presentation. Never echo raw
+// reasons or extra policy fields via the general JSON viewer (even nested).
+const reportJson = computed(() => JSON.stringify(
+  detail.value?.report,
+  (key, value) => key === 'test_policy' ? undefined : value,
+  2
+))
+
 const states: Record<string, string> = {
   passed: '通过',
   failed: '失败',
   completed: '已完成',
   delivered: '已交付',
   quality_failed: '质量验收失败',
+  verification_incomplete: '测试证据不足',
   pipeline_failed: '流水线失败',
   no_tests: '未发现测试',
   unsupported: '暂不支持',
@@ -99,6 +110,8 @@ function stateName(report: any) {
 }
 
 function tagType(report: any) {
+
+  if (report?.status === 'verification_incomplete') return 'warning'
 
   if (report?.success === true) return 'success'
 
@@ -193,21 +206,29 @@ async function loop() {
   }
 }
 
-function changeProject() {
-
+// Both tabs and summary cards change category. Invalidate in-flight reads
+// even if the user immediately switches back to the original selection.
+watch([selected, category], () => {
   detailRequest++
-  data.value = null
+  loading.value = false
   detail.value = null
   dialog.value = false
+}, { flush: 'sync' })
 
+function changeProject() {
+  data.value = null
   loadProject()
 }
 
 async function openReport(row: any) {
 
+  if (row.type !== category.value) return
   const request = ++detailRequest
   const project = selected.value
+  const { type, id } = row
 
+  detail.value = null
+  dialog.value = false
   loading.value = true
 
   try {
@@ -216,9 +237,9 @@ async function openReport(row: any) {
       '/api/quality/' +
       encodeURIComponent(project) +
       '/report/' +
-      encodeURIComponent(row.type) +
+      encodeURIComponent(type) +
       '?report_id=' +
-      encodeURIComponent(row.id)
+      encodeURIComponent(id)
 
     const result = await api(url)
 
@@ -228,6 +249,13 @@ async function openReport(row: any) {
       project !== selected.value
     ) return
 
+    const summary = result?.summary
+    if (!summary || (summary.type != null && summary.type !== type) ||
+        (summary.id != null && summary.id !== id)) {
+      error.value = '报告详情与所选报告不匹配。'
+      return
+    }
+    error.value = ''
     detail.value = result
     dialog.value = true
 
@@ -514,6 +542,11 @@ onUnmounted(() => {
 
         <p>执行耗时：{{ duration(detail.summary.duration) }}</p>
 
+        <TestPolicy
+          v-if="dialog && category === 'quality' && detail.report?.test_policy != null"
+          :policy="detail.report.test_policy"
+        />
+
         <section
           v-for="(module, index) in modules"
           :key="index"
@@ -582,11 +615,11 @@ onUnmounted(() => {
         <el-collapse>
 
           <el-collapse-item
-            title="查看完整结构化 JSON 报告"
+            title="查看结构化 JSON 报告"
             name="json"
           >
 
-            <pre>{{ JSON.stringify(detail.report, null, 2) }}</pre>
+            <pre>{{ reportJson }}</pre>
 
           </el-collapse-item>
 

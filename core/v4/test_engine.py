@@ -14,6 +14,7 @@ from core.v4.sandbox_executor import SandboxExecutor
 from core.v4.workspace_manager import WorkspaceManager
 from core.v4.storage_manager import StorageManager
 from core.v4.run_control import boundary
+from core.v4.unittest_evidence import parse_unittest_evidence
 from core.v4.diagnostics_engine import DiagnosticsEngine
 
 from core.v4.test_registry import get_test_config
@@ -154,10 +155,15 @@ class TestEngine:
 
             if runner == "python":
 
-                runs = re.findall(r"^Ran (\d+) tests?\b", output, re.MULTILINE)
+                runs = re.findall(r"^Ran ([0-9]{1,9}) tests?\b", output, re.MULTILINE)
+                evidence = parse_unittest_evidence(output) if success else None
+                if evidence is not None:
+                    report["case_evidence"] = evidence
                 if success and runs:
-                    skipped = re.findall(r"^OK \(skipped=(\d+)", output, re.MULTILINE)
+                    skipped = re.findall(r"^OK \(skipped=([0-9]{1,9})\b", output, re.MULTILINE)
                     count = int(runs[-1]) - (int(skipped[-1]) if skipped else 0)
+                    if evidence is not None:
+                        count = evidence["passed_tests"]
                     report["test_count"] = max(0, count)
                     if count <= 0:
                         success = False

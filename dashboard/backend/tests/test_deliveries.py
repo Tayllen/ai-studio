@@ -116,6 +116,45 @@ class Deliveries(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(value, result.text + str(detail))
         self.assertFalse((self.root / 'unused.db').exists())
 
+    async def test_strict_release_can_export_only_with_matching_gate_evidence(self):
+        (self.source / 'docs').mkdir()
+        (self.source / 'docs/requirements.md').write_text('至少2个有效测试用例。禁止跳过测试。')
+        policy = dict(version=1, min_tests=2, forbid_skips=True, passed_tests=2, skipped_tests=0,
+                      status='passed', reasons=[])
+        module = dict(language='python', relative_path='.', success=True, status='passed', test_count=2,
+                      case_evidence=dict(passed_tests=2, skipped_tests=0))
+        quality = dict(success=True, status='passed', test_policy=policy, build=dict(success=True, passed=1),
+                       tests=dict(success=True, total=1, passed=1, modules=[module]))
+        release = self.manager.deliver(self.source, dict(success=True, status='passed', quality=quality))
+        self.path = Path(release['delivery_path'])
+        self.assertTrue(self.path.name.startswith('release_v44_'))
+        self.base = f'/api/deliveries/{self.project}/{self.path.name}'
+        self.manifest = self.path / MANIFEST
+        detail = await self.detail()
+        self.assertEqual(detail['integrity'], 'verified')
+        self.assertFalse(detail['legacy'])
+        self.assertEqual(detail['test_policy'], policy)
+        self.assertEqual((await self.post('source/app.py')).json()['content'], self.text)
+        download = await self.post()
+        self.assertEqual(download.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+            self.assertEqual(json.loads(archive.read(REPORT))['test_policy'], policy)
+        # Even if the manifest has been rewritten to match the new summary and no
+        # separate digest is available, the unchanged requirement is authoritative.
+        path = self.path / REPORT
+        summary = json.loads(path.read_bytes())
+        summary['test_policy']['min_tests'] = 1
+        path.write_text(json.dumps(summary))
+        self.rebuild_manifest_for_report(path)
+        await self.assert_locked('invalid')
+
+    def rebuild_manifest_for_report(self, path):
+        data = json.loads(self.manifest.read_bytes())
+        entry = next(f for f in data['files'] if f['path'] == REPORT)
+        entry.update(bytes=path.stat().st_size, sha256=sha(path.read_bytes()))
+        data['total_bytes'] = sum(f['bytes'] for f in data['files'])
+        self.manifest.write_text(json.dumps(data))
+
     async def test_auth_origin_host_and_method(self):
         for suffix in ('/preview', '/download'):
             route = self.base + suffix

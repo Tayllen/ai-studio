@@ -177,7 +177,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                 boundary('verifying')
                 if stage_callback:
                     stage_callback('verifying')
-                report = DeliveryPipeline(expected_outputs=verified).run(Path(project_path), **options)
+                pipeline = DeliveryPipeline(expected_outputs=verified, approved_requirement=requirement)
+                report = pipeline.run(Path(project_path), **options)
         except StopWorkflow as stop:
             return {'route': stop.action}
         if report['success']:
