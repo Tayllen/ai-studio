@@ -6,6 +6,8 @@ from datetime import datetime
 from contextlib import contextmanager
 
 from dashboard.backend.settings import DASHBOARD_ROOT
+from dashboard.backend.services import designs
+from core.v4.design_review import tag_plan
 
 
 DB_PATH = DASHBOARD_ROOT / "runtime/jobs.db"
@@ -82,6 +84,8 @@ class JobStore:
                 )
             """)
 
+            designs.init_schema(conn)
+
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS
                 idx_jobs_status
@@ -129,7 +133,7 @@ class JobStore:
                 SELECT COUNT(*) FROM jobs
                 WHERE status IN (
                     'queued',
-                    'awaiting_approval',
+                    'awaiting_approval', 'design_queued', 'awaiting_design',
                     'approved'
                 )
             """).fetchone()[0]
@@ -190,7 +194,7 @@ class JobStore:
             active = conn.execute("""
                 SELECT COUNT(*) FROM jobs
                 WHERE status IN (
-                    'planning',
+                    'planning', 'designing',
                     'developing',
                     'building',
                     'testing',
@@ -205,7 +209,7 @@ class JobStore:
 
             row = conn.execute("""
                 SELECT * FROM jobs
-                WHERE status IN ('approved', 'queued')
+                WHERE status IN ('approved', 'design_queued', 'queued')
                 ORDER BY
                     CASE status
                         WHEN 'approved' THEN 0
@@ -219,11 +223,8 @@ class JobStore:
 
                 return None
 
-            status = (
-                "planning"
-                if row["status"] == "queued"
-                else "developing"
-            )
+            status = {'queued': 'planning', 'design_queued': 'designing',
+                      'approved': 'developing'}[row['status']]
 
             conn.execute("""
                 UPDATE jobs
@@ -242,6 +243,8 @@ class JobStore:
             return self.decode(updated)
 
     def save_plan(self, job_id, plan, project_id=None):
+
+        plan = tag_plan(plan)
 
         with self.connect() as conn:
 
@@ -264,22 +267,20 @@ class JobStore:
 
                 raise RuntimeError("项目状态不允许保存方案")
 
+            designs.register(conn, job_id, plan)
+
     def approve(self, job_id):
-
         with self.connect() as conn:
-
-            cursor = conn.execute("""
-                UPDATE jobs
-                SET status = 'approved',
-                    updated_at = ?
-                WHERE id = ?
-                AND status = 'awaiting_approval'
-            """, (
-                now(),
-                job_id,
-            ))
-
-            return cursor.rowcount == 1
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                target = designs.next_status(conn, job_id)
+            except (TypeError, ValueError):
+                return False
+            if target == 'queued':
+                return False
+            return conn.execute("""
+                UPDATE jobs SET status=?, updated_at=? WHERE id=? AND status='awaiting_approval'
+            """, (target, now(), job_id)).rowcount == 1
 
     def pause(self, job_id):
         # Only approved development can be resumed. Never promote an unapproved plan.
@@ -293,7 +294,7 @@ class JobStore:
     def resume(self, job_id):
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            waiting = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','approved','awaiting_approval')").fetchone()[0]
+            waiting = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design')").fetchone()[0]
             if waiting >= MAX_QUEUED_JOBS:
                 return False
             return conn.execute("""
@@ -304,10 +305,10 @@ class JobStore:
     def cancel(self, job_id):
         with self.connect() as conn:
             return conn.execute("""
-                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','paused')
+                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','paused')
                     THEN 'cancelled' ELSE 'cancel_requested' END, updated_at=?
-                WHERE id=? AND status IN ('queued','approved','awaiting_approval','paused',
-                    'planning','developing','verifying','building','testing','repairing','pause_requested')
+                WHERE id=? AND status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','paused',
+                    'planning', 'designing','developing','verifying','building','testing','repairing','pause_requested')
             """, (now(), job_id)).rowcount == 1
 
     def recover_interrupted(self):
@@ -320,7 +321,7 @@ class JobStore:
                       WHEN 'cancel_requested' THEN 'cancelled' ELSE 'interrupted' END,
                     updated_at = ?
                 WHERE status IN (
-                    'planning',
+                    'planning', 'designing',
                     'developing',
                     'building',
                     'testing',
@@ -346,7 +347,7 @@ class JobStore:
                     updated_at = ?
                 WHERE id = ?
                 AND status IN (
-                    'planning',
+                    'planning', 'designing',
                     'developing',
                     'building',
                     'testing',
@@ -412,7 +413,7 @@ class JobStore:
                 SELECT COUNT(*) FROM jobs
                 WHERE status IN (
                     'queued',
-                    'awaiting_approval',
+                    'awaiting_approval', 'design_queued', 'awaiting_design',
                     'approved'
                 )
             """).fetchone()[0]
@@ -438,11 +439,10 @@ class JobStore:
 
                 return False
 
-            status = (
-                "approved"
-                if row["plan"]
-                else "queued"
-            )
+            try:
+                status = designs.next_status(conn, job_id)
+            except (TypeError, ValueError):
+                return False
 
             cursor = conn.execute("""
                 UPDATE jobs

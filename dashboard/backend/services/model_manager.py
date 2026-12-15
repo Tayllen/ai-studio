@@ -39,6 +39,9 @@ GLOBAL_LOCK = ROOT / "workspace/.v4-global.lock"
 ACTIVE_STATES = {
     "queued",
     "planning",
+    "design_queued",
+    "designing",
+    "awaiting_design",
     "awaiting_approval",
     "approved",
     "developing",

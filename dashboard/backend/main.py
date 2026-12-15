@@ -254,3 +254,7 @@ app.include_router(settings_router)
 from dashboard.backend.api.deliveries import router as deliveries_router
 
 app.include_router(deliveries_router)
+
+from dashboard.backend.api.designs import router as designs_router
+
+app.include_router(designs_router)

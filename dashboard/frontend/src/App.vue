@@ -8,6 +8,7 @@ import QualityView from './views/Quality.vue'
 import Logs from './views/Logs.vue'
 import Tokens from './views/Tokens.vue'
 import Development from './views/Development.vue'
+import Designs from './views/Designs.vue'
 import WorkflowView from './views/Workflow.vue'
 import Agents from './views/Agents.vue'
 import Projects from './views/Projects.vue'
@@ -17,7 +18,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import {
   LayoutDashboard, Cpu, MemoryStick, Bot,
   FolderKanban, Workflow, Terminal, Settings,
-  HardDrive, Layers, Package, Activity,
+  HardDrive, Layers, Package, Activity, Palette,
   CircleDot, Server, ChevronRight
 } from 'lucide-vue-next'
 
@@ -39,6 +40,13 @@ use([
 ])
 
 const page = ref('overview')
+const designJob = ref('')
+
+function navigate(next: string, jobId = '') {
+  if (next === page.value) return
+  designJob.value = jobId
+  page.value = next
+}
 
 const system = ref<any>(null)
 const projects = ref<any[]>([])
@@ -62,6 +70,7 @@ const navigation: {
   { title: '全局总览', icon: LayoutDashboard, enabled: true, page: 'overview' },
   { title: '项目管理', icon: FolderKanban, enabled: true, page: 'projects' },
   { title: '开发任务', icon: Terminal, enabled: true, page: 'development' },
+  { title: '设计中心', icon: Palette, enabled: true, page: 'designs' },
   { title: 'Agent 中心', icon: Bot, enabled: true, page: 'agents' },
   { title: '工作流', icon: Workflow, enabled: true, page: 'workflow' },
   { title: '资源监控', icon: Activity, enabled: true, page: 'resources' },
@@ -209,18 +218,20 @@ const memoryChart = computed(() =>
 
       <div class="nav-label">WORKSPACE</div>
 
-      <div
+      <button
         v-for="item in navigation"
         :key="item.title"
         class="nav"
         :class="{ active: item.page === page, disabled: !item.enabled }"
-        @click="item.enabled && item.page && (page = item.page)" 
+        :disabled="!item.enabled"
+        :aria-current="item.page === page ? 'page' : undefined"
+        @click="item.page && navigate(item.page)"
       >
         <component :is="item.icon" :size="19" />
         <span>{{ item.title }}</span>
         <ChevronRight v-if="item.enabled" :size="15" />
         <small v-else>待接入</small>
-      </div>
+      </button>
 
       <div class="sidebar-bottom">
         <Server :size="17" />
@@ -231,6 +242,15 @@ const memoryChart = computed(() =>
       </div>
 
     </aside>
+
+    <nav class="mobile-nav" aria-label="工作区">
+      <strong>AI STUDIO</strong>
+      <select aria-label="工作区导航" :value="page" @change="navigate(($event.target as HTMLSelectElement).value)">
+        <option v-for="item in navigation" :key="item.title" :value="item.page" :disabled="!item.enabled">
+          {{ item.title }}
+        </option>
+      </select>
+    </nav>
 
     <main class="main">
 
@@ -255,7 +275,9 @@ const memoryChart = computed(() =>
 
       <Projects v-else-if="page === 'projects'" />
 
-      <Development v-else-if="page === 'development'" />
+      <Development v-else-if="page === 'development'" @open-design="navigate('designs', $event)" />
+
+      <Designs v-else-if="page === 'designs'" :initial-job-id="designJob" @development="navigate('development')" />
 
       <WorkflowView v-else-if="page === 'workflow'" />
 
@@ -496,7 +518,12 @@ body { margin: 0; }
   min-height: 100vh;
 }
 
+.mobile-nav { display: none; }
+
 .sidebar {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
   width: 238px;
   background: #101722;
   border-right: 1px solid #232d3d;
@@ -542,6 +569,12 @@ small {
 }
 
 .nav {
+  flex: none;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  font-family: inherit;
+  width: 100%;
   padding: 13px 12px;
   margin-bottom: 5px;
   border-radius: 8px;
@@ -571,9 +604,8 @@ small {
 .nav small { font-size: 10px; }
 
 .sidebar-bottom {
-  position: absolute;
-  bottom: 25px;
-  left: 25px;
+  margin: auto 0 0 11px;
+  padding-top: 20px;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -741,9 +773,22 @@ footer {
   .service-grid { grid-template-columns: repeat(2,1fr); }
 }
 
-@media(max-width: 750px) {
+@media(max-width: 840px) {
+  .shell { flex-direction:column; }
   .sidebar { display:none; }
-  .main { margin-left:0; width:100%; padding:16px; }
+  .mobile-nav {
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    padding:12px 16px; background:#101722; border-bottom:1px solid #253044;
+    font-size:13px; letter-spacing:1px;
+  }
+  .mobile-nav select {
+    max-width:65%; padding:9px; background:#19273b; color:#e7eef8;
+    border:1px solid #354660; border-radius:8px; font:inherit;
+  }
+  .main { margin-left:0; width:100%; min-width:0; padding:16px; }
+}
+
+@media(max-width: 750px) {
   .charts, .disk-grid { grid-template-columns: 1fr; }
 }
 </style>

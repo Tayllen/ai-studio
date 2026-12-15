@@ -7,6 +7,7 @@ from pathlib import Path
 
 from agents.manager.planning import ManagerPlanner
 from core.v4.acceptance import plan_project
+from core.v4.design_review import APPROVED_FILE, digest, load_approved
 
 from core.v4.task_store import TaskStore
 from core.v4.dependency_manager import validate_tasks
@@ -85,6 +86,10 @@ class DevelopmentAdapter:
     def initialize_project(self, job):
 
         plan = self.validate_plan(job["plan"])
+
+        review = plan.get('design_review')
+        if review and (not job.get('approved_design') or digest(job['approved_design']) != review.get('file_sha256')):
+            raise ValueError('缺少已确认的设计版本')
 
         job_id = job["id"]
 
@@ -173,6 +178,15 @@ class DevelopmentAdapter:
                 job["requirement"],
                 encoding="utf-8",
             )
+
+        if review:
+            reference = root / APPROVED_FILE
+            if not reference.exists() and not reference.is_symlink():
+                if (root / 'tasks.db').exists():
+                    raise ValueError('工作区内已批准设计文件缺失，禁止恢复')
+                with reference.open('x', encoding='utf-8') as stream:
+                    stream.write(job['approved_design'])
+            load_approved(root, plan)
 
         if (root / "tasks.db").is_symlink():
 

@@ -164,7 +164,7 @@ async def workflow_events(job_id: str):
             elif idle >= 15:
                 yield ': heartbeat\n\n'
                 idle = 0
-            if item['status'] in ('paused', 'cancelled', 'failed', 'completed', 'interrupted', 'awaiting_approval'):
+            if item['status'] in ('paused', 'cancelled', 'failed', 'completed', 'interrupted', 'awaiting_approval', 'awaiting_design'):
                 return
             await asyncio.sleep(1)
             idle += 1

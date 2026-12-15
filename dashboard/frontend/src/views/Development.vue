@@ -4,7 +4,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Rocket, Plus, ClipboardList } from 'lucide-vue-next'
 import { api } from '../services/api'
 
-const controlKey = ref('')
+const emit = defineEmits<{ 'open-design': [jobId: string] }>()
+
 const title = ref('')
 const requirement = ref('')
 const jobs = ref<any[]>([])
@@ -20,6 +21,9 @@ const states: Record<string, string> = {
   queued: '等待规划',
   planning: '正在规划',
   awaiting_approval: '等待审批',
+  design_queued: '原型待生成',
+  designing: '原型生成中',
+  awaiting_design: '原型待确认',
   approved: '等待开发',
   developing: '正在开发',
   pause_requested: '正在暂停 · 等待安全边界',
@@ -45,14 +49,24 @@ const states: Record<string, string> = {
   cancelled: '已取消'
 }
 
+const designStages = ['design_queued', 'designing', 'awaiting_design']
+const designFlow = '开发计划审批通过后，系统会先生成视觉原型。只有在设计中心确认原型后，才会开始开发。'
 const mayPause = ['approved', 'developing', 'verifying', 'building', 'testing', 'repairing']
-const mayCancel = [...mayPause, 'queued', 'planning', 'awaiting_approval', 'paused', 'pause_requested']
-const settled = ['completed', 'cancelled', 'paused', 'interrupted', 'failed', 'awaiting_approval']
+const mayCancel = [...mayPause, ...designStages, 'queued', 'planning', 'awaiting_approval', 'paused', 'pause_requested']
+const settled = ['completed', 'cancelled', 'paused', 'interrupted', 'failed', 'awaiting_approval', 'awaiting_design']
 const workflow = ref<any>(null)
 const streamState = ref('')
 let stream: EventSource | undefined
 let selected = ''
 let selectionVersion = 0
+
+function needsDesignReview(plan: any) {
+  return plan?.design_review?.enabled === true
+}
+
+function openDesign(job: any) {
+  if (designStages.includes(job.status)) emit('open-design', job.id)
+}
 
 function closeStream() {
   stream?.close()
@@ -142,39 +156,33 @@ async function refresh() {
 
 async function post(path: string, body?: unknown) {
 
-  if (!controlKey.value) {
-    const result = await ElMessageBox.prompt(
-      '请输入 AI Studio 操作密钥',
-      '操作授权',
-      {
-        inputType: 'password',
-        confirmButtonText: '确认',
-        cancelButtonText: '取消'
-      }
-    )
-
-    controlKey.value = result.value.trim()
+  let key: string
+  try {
+    const result = await ElMessageBox.prompt('请输入 AI Studio 操作密钥', '操作授权', {
+      inputType: 'password', inputValue: '', confirmButtonText: '确认', cancelButtonText: '取消',
+      inputValidator: (v: string) => !!v?.trim() || '请输入操作密钥'
+    })
+    key = result.value.trim()
+  } catch {
+    return null
   }
-
+  if (!key || stopped) return null
 
   const response = await fetch(path, {
-    method: 'POST',
+    method: 'POST', cache: 'no-store', redirect: 'error', credentials: 'omit',
     headers: {
       'Content-Type': 'application/json',
-      'X-AI-Studio-Key': controlKey.value
+      'X-AI-Studio-Key': key
     },
     body: body === undefined
       ? undefined
       : JSON.stringify(body)
   })
 
-  if (response.status === 401) {
-    controlKey.value = ''
-  }
-
   if (!response.ok) {
-    const data = await response.json()
-    throw new Error(data.detail || '操作失败')
+    const data = await response.json().catch(() => null)
+    const reason = typeof data?.detail === 'string' ? data.detail : ''
+    throw new Error(reason && !reason.includes(key) ? reason : '操作失败')
   }
 
   return response.json()
@@ -197,6 +205,7 @@ async function submit() {
       requirement: requirement.value
     })
 
+    if (!job || stopped) return
     jobs.value.unshift(job)
 
     title.value = ''
@@ -236,17 +245,36 @@ async function openDetail(row: any) {
 }
 
 async function action(job: any, name: string) {
+  if (designStages.includes(job.status) && name !== 'cancel') return
+
+  let plan = job.plan
+  // Queue summaries may omit the plan, but the approval prompt needs its review flag.
+  if (name === 'approve' && !plan) {
+    try {
+      const current = await api('/api/jobs/' + job.id)
+      if (stopped) return
+      if (current.status !== 'awaiting_approval') {
+        ElMessage.warning('任务状态已更新，请重新查看任务详情')
+        return
+      }
+      plan = current.plan
+    } catch {
+      ElMessage.error('无法读取开发方案，请稍后重试')
+      return
+    }
+  }
 
   try {
 
     await ElMessageBox.confirm(
       ({
-        approve: '确认此开发方案？', retry: '重试会复核并保留已完成文件，恢复失败及受阻任务，再执行验收。可能调用模型，确认重试？',
+        approve: needsDesignReview(plan) ? `确认审批此开发计划？${designFlow}` : '确认此开发方案？',
+        retry: '重试会复核并保留已完成文件，恢复失败及受阻任务，再执行验收。可能调用模型，确认重试？',
         pause: '停止派发新任务。已发出的调用或容器会在安全边界结束，然后保存检查点。',
         resume: '沿用已审批方案和已验证文件，恢复剩余工作？',
         cancel: '确认取消？运行中的调用会先收尾。已生成文件保留，不再继续交付。'
       } as Record<string, string>)[name] || '确认操作？',
-      '操作确认'
+      '操作确认', { confirmButtonText: '确认', cancelButtonText: '取消' }
     )
 
   } catch {
@@ -259,6 +287,7 @@ async function action(job: any, name: string) {
       '/api/jobs/' + job.id + '/' + name
     )
 
+    if (!updated || stopped) return
     if (detail.value?.id === job.id) {
       ++selectionVersion
       detail.value = updated
@@ -311,7 +340,7 @@ onUnmounted(() => {
     </header>
 
     <el-alert
-      title="提交需求后由后台Worker生成开发方案，审批后开始正式开发。"
+      title="提交需求后，系统会生成开发计划。新视觉方案需先审批计划，再生成原型，在设计中心确认原型后才会开始开发。其他方案审批通过后直接进入开发。"
       type="info"
       :closable="false"
       show-icon
@@ -364,6 +393,15 @@ onUnmounted(() => {
             </el-button>
 
             <el-button
+              v-if="designStages.includes(row.status)"
+              link
+              type="primary"
+              @click.stop="openDesign(row)"
+            >
+              查看设计
+            </el-button>
+
+            <el-button
               v-if="row.status === 'awaiting_approval'"
               link
               type="success"
@@ -402,7 +440,7 @@ onUnmounted(() => {
 
     </section>
 
-    <section v-if="detail" class="card section">
+    <section v-if="detail" class="card section job-detail">
 
       <h2>项目详情</h2>
 
@@ -414,6 +452,19 @@ onUnmounted(() => {
         当前状态：
         {{ states[detail.status] || detail.status }}
       </p>
+
+      <div v-if="needsDesignReview(detail.plan) || designStages.includes(detail.status)" class="design-review">
+        <el-alert
+          :title="detail.status === 'awaiting_design' ? '原型已生成，请前往设计中心确认' : '新视觉方案审批流程'"
+          :description="designFlow"
+          :type="detail.status === 'awaiting_design' ? 'warning' : 'info'"
+          :closable="false"
+        />
+        <div v-if="designStages.includes(detail.status)" class="design-actions">
+          <el-button type="primary" @click="openDesign(detail)">查看设计</el-button>
+          <el-button type="danger" plain @click="action(detail, 'cancel')">取消任务</el-button>
+        </div>
+      </div>
 
       <section v-if="workflow" class="workflow-panel">
         <div class="workflow-title">
@@ -558,7 +609,19 @@ onUnmounted(() => {
   display:flex;
   align-items:center;
   justify-content:space-between;
+  flex-wrap:wrap;
+  gap:12px;
   margin-bottom:25px;
+}
+
+.job-detail { overflow-wrap:anywhere; }
+.design-review, .design-actions { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
+.design-review { margin:16px 0; }
+.design-review .el-alert { flex:1 1 340px; min-width:0; }
+.design-actions .el-button + .el-button { margin-left:0; }
+@media (max-width:600px) {
+  .design-actions { width:100%; }
+  .design-actions .el-button { flex:1 1 auto; }
 }
 
 pre {

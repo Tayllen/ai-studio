@@ -14,6 +14,8 @@ const javascript = ts.transpileModule(source, { compilerOptions: {
 } }).outputText
 const streams = []
 const posts = []
+const confirmations = []
+const emitted = []
 const failures = []
 let cleanup
 class LocalStream {
@@ -22,27 +24,30 @@ class LocalStream {
   update(payload) { this.onmessage({ data: JSON.stringify(payload) }) }
 }
 const job = { id: 'job_0123456789abcdef', status: 'developing' }
+let currentJob = job
 const data = { thread: 'test-thread', nodes: [], events: [], checkpoints: [], completed: 1, total: 2 }
 const imports = {
   vue: { ...vue, onMounted: () => {}, onUnmounted: fn => { cleanup = fn } },
   'element-plus': {
     ElMessage: { error: e => failures.push(e), success() {} },
-    ElMessageBox: { confirm: async () => true, prompt: async () => ({ value: 'fixture' }) }
+    ElMessageBox: { confirm: async message => { confirmations.push(message); return true }, prompt: async () => ({ value: 'fixture' }) }
   },
   'lucide-vue-next': {},
-  '../services/api': { api: async url => url.endsWith('/workflow') ? { workflow: data } : { ...job } }
+  '../services/api': { api: async url => url.endsWith('/workflow') ? { workflow: data } : { ...currentJob } }
 }
 async function request(url, options) {
   assert.equal(options.method, 'POST')
   assert.equal(options.headers['X-AI-Studio-Key'], 'fixture')
   posts.push(url)
-  return { ok: true, json: async () => ({ ...job, status: url.endsWith('/pause') ? 'pause_requested' : 'approved' }) }
+  const status = url.endsWith('/pause') ? 'pause_requested' : url.endsWith('/cancel') ? 'cancelled'
+    : url.endsWith('/approve') && currentJob.plan?.design_review?.enabled === true ? 'design_queued' : 'approved'
+  return { ok: true, json: async () => ({ ...currentJob, status }) }
 }
 const compiled = {}
 const load = new Function('exports', 'require', 'window', 'EventSource', 'fetch', javascript)
 load(compiled, key => { assert(key in imports, key); return imports[key] }, { EventSource: LocalStream }, LocalStream, request)
 async function test() {
-  const vm = compiled.default.setup({}, { expose() {} })
+  const vm = compiled.default.setup({}, { expose() {}, emit: (...args) => emitted.push(args) })
   assert.deepEqual(vm.nodeIssues({ nodes: [
     { id: 'T7', issue: { message: '格式错误', line: 7, column: 16 } },
     { id: 'T8', issue: { message: '换行异常', line: 1, column: 0 } },
@@ -66,9 +71,44 @@ async function test() {
   streams[0].update({ status: 'cancelled', workflow: null })
   assert.equal(vm.detail.value.status, 'approved', 'an old connection must not overwrite a later selection')
   assert.deepEqual(posts, ['pause', 'resume'].map(action => `/api/jobs/${job.id}/${action}`))
+
+  const summary = { ...job, status: 'awaiting_approval' }
+  for (const enabled of [false, 'true', undefined]) {
+    currentJob = { ...summary, plan: { design_review: { enabled } } }
+    await vm.action(currentJob, 'approve')
+    assert.equal(confirmations.at(-1), '确认此开发方案？')
+    assert.equal(vm.detail.value.status, 'approved')
+  }
+  currentJob = { ...summary, plan: { design_review: { enabled: true } } }
+  await vm.action(summary, 'approve') // The list entry may not include its plan.
+  assert.match(confirmations.at(-1), /审批.*生成.*原型.*设计中心确认.*才会开始开发/)
+  assert.equal(posts.at(-1), `/api/jobs/${job.id}/approve`)
+  assert.equal(vm.detail.value.status, 'design_queued')
+  const designStream = streams.at(-1)
+  designStream.update({ status: 'designing', workflow: data })
+  assert.equal(vm.detail.value.status, 'designing')
+  designStream.update({ status: 'awaiting_design', workflow: data })
+  assert.equal(vm.jobs.value[0].status, 'awaiting_design')
+  assert(designStream.closed)
+
+  for (const [status, label] of Object.entries({ design_queued: '待生成', designing: '生成中', awaiting_design: '待确认' })) {
+    const designJob = { ...currentJob, status }
+    assert(vm.states[status].includes(label))
+    assert(vm.mayCancel.includes(status) && !vm.mayPause.includes(status))
+    vm.openDesign(designJob)
+    assert.deepEqual(emitted.pop(), ['open-design', job.id])
+    const before = posts.length
+    for (const action of ['pause', 'resume', 'approve', 'start']) await vm.action(designJob, action)
+    assert.equal(posts.length, before)
+    await vm.action(designJob, 'cancel')
+    assert.equal(posts.at(-1), `/api/jobs/${job.id}/cancel`)
+    assert.equal(vm.detail.value.status, 'cancelled')
+  }
+  await vm.action({ ...currentJob, status: 'failed' }, 'retry')
+  assert.equal(posts.at(-1), `/api/jobs/${job.id}/retry`)
   cleanup()
   assert(streams.every(stream => stream.closed))
   assert.deepEqual(failures, [])
-  console.log('Vue setup: SSE, pause request, pause confirmed, resume, stale stream and cleanup OK')
+  console.log('Vue setup: SSE, pause/resume, design review, cancellation, retry and cleanup OK')
 }
 test().catch(error => { console.error(error); process.exitCode = 1 })

@@ -7,6 +7,8 @@ from pathlib import Path
 
 from dashboard.backend.services.job_store import JobStore
 from dashboard.backend.worker.development import DevelopmentAdapter
+from dashboard.backend.services import designs
+from dashboard.backend.worker import design
 
 from core.v4.process_lock import execution_lock, GLOBAL_LOCK
 from providers.failures import ProviderFailure
@@ -80,7 +82,12 @@ class Worker:
                     flush=True,
                 )
 
+            elif job["status"] == "designing":
+                design.generate(self.store, job)
+
             elif job["status"] == "developing":
+
+                job = designs.approved_job(self.store, job)
 
                 root = self.adapter.initialize_project(
                     job
@@ -135,7 +142,10 @@ class Worker:
             self.store.finish(
                 job_id,
                 success=False,
-                error=(str(error) if isinstance(error, ProviderFailure) else
+                error=("原型格式或安全校验失败，未放行开发。请手动重试设计生成。"
+                       if isinstance(error, design.InvalidPrototype) else
+                       "设计记录与已批准内容不匹配，已阻止开发。" if isinstance(error, designs.ReviewConflict) else
+                       str(error) if isinstance(error, ProviderFailure) else
                        "执行失败: " + type(error).__name__ + "，请检查本地运行记录"),
             )
 

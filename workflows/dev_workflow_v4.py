@@ -12,6 +12,7 @@ from core.v3.generation import GenerationError, RETRYABLE, public_issue
 from core.v3.task_executor import TaskExecutor
 from core.v4.config import MAX_WORKERS
 from core.v4.acceptance import preflight
+from core.v4.design_review import APPROVED_FILE, load_approved
 from core.v4.integrity import check_outputs
 from core.v4.delivery_pipeline import DeliveryPipeline
 from core.v4.dependency_manager import validate_tasks
@@ -108,6 +109,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
     if type(max_workers) is not int or not 1 <= max_workers <= MAX_WORKERS:
         raise ValueError('非法并发数量')
     tasks = _checked_tasks(store, plan)
+    if plan.get('design_review'):
+        load_approved(project_path, plan)
     reviewed = {}
     conflict = check_outputs(store, tasks, review=reviewed if accept_existing else None)
     if conflict:
@@ -158,6 +161,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
     def verify(state: ProjectState):
         nonlocal report
         verified = {}
+        if plan.get('design_review'):
+            verified[APPROVED_FILE] = plan['design_review']['file_sha256']
         current = _checked_tasks(store, plan)
         if any(t['status'] != 'completed' for t in current):
             return {'route': 'dispatch'}
