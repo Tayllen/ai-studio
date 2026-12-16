@@ -165,3 +165,66 @@ class DesignTest(unittest.TestCase):
         self.assertFalse(tags.attrs('nav'))
         self.assertEqual(len(tags.attrs('input')), 1)
         self.assertIn('checked', tags.attrs('input')[0])
+
+
+class GeneratedDraftTest(unittest.TestCase):
+    def draft(self):
+        repeated = '<div class="repeating-product-card a"><span>产品</span></div>' * 100
+        obj = design(css='@media (max-width:640px){.repeating-product-card.a:hover,.a>.x{color:red}}'
+                     '.x::before{content:".repeating-product-card";opacity:0.5}')
+        obj['screens'] = [{'id':f'p{i}', 'title':str(i), 'html':repeated +
+            '<a class="a" href="#p0" title="repeating-product-card">.repeating-product-card</a>'}
+            for i in range(14)]
+        return obj
+
+    def test_compact_only_new_draft_keep_prose_links_and_selectors(self):
+        from core.v4.design_document import DesignSizeError, prepare_generated_design
+        obj = self.draft()
+        raw = json.dumps(obj)
+        with self.assertRaises(DesignSizeError):
+            validate_design(obj)
+        compact = prepare_generated_design(obj)
+        self.assertEqual(raw, json.dumps(obj))
+        self.assertEqual(len(compact['screens']), 14)
+        self.assertEqual(compact, validate_design(compact))
+        self.assertEqual(compact, prepare_generated_design(compact))
+        self.assertEqual(prepare_generated_design(design()), validate_design(design()))
+        for i, screen in enumerate(compact['screens']):
+            self.assertEqual(screen['id'], f'p{i}')
+            attrs = Tags(screen['html']).attrs('div')
+            self.assertEqual(len(attrs), 100)
+            tile, existing = attrs[0]['class'].split()
+            self.assertNotEqual(tile, existing)
+            self.assertIn(f'.{tile}.{existing}:hover,.{existing}>.', compact['css'])
+            self.assertIn('content:".repeating-product-card";opacity:0.5', compact['css'])
+            self.assertIn('href="#p0" title="repeating-product-card">.repeating-product-card</a>',screen['html'])
+        self.assertIn('for="ds-p0"', render_design(compact))
+
+    def test_reject_unsafe_drafts_even_if_aliases_could_fit(self):
+        from core.v4.design_document import DesignSizeError, prepare_generated_design
+        for extra in ['<script>x</script>', '<a href="#bad">x</a>', '<div onclick="x">x</div>']:
+            obj = self.draft()
+            obj['screens'][0]['html'] += extra
+            with self.assertRaises(ValueError):
+                prepare_generated_design(obj)
+        for bad in ['.x{background:url(https://example.invalid)}','@import "evil";']:
+            obj = self.draft()
+            obj['css'] += bad
+            with self.assertRaises(ValueError):
+                prepare_generated_design(obj)
+        for obj in [design('中' * 28000), design('>' * 22000), design('<div class="one">' + '中'*28000 + '</div>')]:
+            with self.assertRaises(DesignSizeError):
+                prepare_generated_design(obj)
+        obj = self.draft()
+        obj['screens'][0]['html'] += 'y' * 17000
+        with self.assertRaises(DesignSizeError):
+            prepare_generated_design(obj)
+
+    def test_normalized_escaping_alone_can_cross_the_budget(self):
+        from core.v4.design_document import DesignSizeError, prepare_generated_design
+        obj = design("<div class='repeated-container'>x</div>" * 500 + '中' * 20600,
+                     css='.repeated-container{display:grid}')
+        self.assertLess(len(json.dumps(obj, ensure_ascii=False).encode()), 80 * 1024)
+        with self.assertRaises(DesignSizeError):
+            validate_design(obj)
+        self.assertEqual(prepare_generated_design(obj)['screens'][0]['html'].count('中'), 20600)

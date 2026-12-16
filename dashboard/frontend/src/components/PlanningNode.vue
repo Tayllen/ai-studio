@@ -1,39 +1,29 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ClipboardList, PenTool } from 'lucide-vue-next'
-import { planningFailure, stageName, type MonitorJob } from '../services/monitorProjects'
+import { ClipboardList, PenTool, CircleCheck } from 'lucide-vue-next'
+import type { MonitorJob } from '../services/monitorProjects'
+import type { PhaseNode } from '../utils/planGraph'
 
-const props = defineProps<{ job: MonitorJob; role: 'manager' | 'designer' }>()
-const roleName = computed(() => props.role === 'manager' ? '项目经理 Agent' : '设计师 Agent')
-const call = computed(() => props.job.status === 'planning' ? props.job.planning_call : undefined)
-const note = computed(() => {
-  switch (props.job.status) {
-    case 'queued': return '等待开始规划'
-    case 'planning': return '暂无模型调用快照'
-    case 'awaiting_approval': return '请在开发任务中审批方案'
-    case 'design_queued': return '等待生成原型'
-    case 'designing': return '原型设计阶段'
-    case 'awaiting_design': return '请在设计中心确认原型'
-    case 'failed': return planningFailure(props.job)
-    default: return '查看任务阶段详情'
-  }
-})
+const props = defineProps<{ job: MonitorJob; stage: PhaseNode }>()
+const manager = computed(() => props.stage.role === 'manager')
+const roleName = computed(() => manager.value ? '项目经理 Agent' : '设计师 Agent')
+const call = computed(() => manager.value && props.stage.status === 'planning' ? props.job.planning_call : undefined)
 </script>
 
 <template>
-  <button type="button" class="planning-node" data-testid="planning-node"
-    :data-role="role" :data-status="job.status" :data-job-id="job.id"
-    :aria-label="`${roleName} · ${stageName(job)} · 查看节点详情`" @keydown.stop>
+  <button type="button" class="planning-node" :data-testid="manager ? 'planning-node' : 'design-stage-node'"
+    :data-role="stage.role" :data-status="stage.status" :data-job-id="job.id"
+    :aria-label="`${roleName} · ${manager ? '方案规划' : '原型审核'} · ${stage.label} · 查看节点详情`" @keydown.stop>
     <span class="node-head">
-      <component :is="role === 'manager' ? ClipboardList : PenTool" :size="18" aria-hidden="true" />
+      <component :is="stage.status === 'completed' ? CircleCheck : manager ? ClipboardList : PenTool" :size="18" aria-hidden="true" />
       <strong>{{ roleName }}</strong>
-      <span class="node-state" data-testid="planning-status">{{ stageName(job) }}</span>
+      <span class="node-state" :data-testid="manager ? 'planning-status' : 'design-status'">{{ stage.label }}</span>
     </span>
-    <span class="node-subject" :title="job.title">{{ job.title }}</span>
+    <span class="node-subject" :title="job.title">{{ manager ? job.title : '原型审核 · ' + job.title }}</span>
     <span v-if="call" class="node-foot" data-testid="planning-call">
       <span :title="call.model">{{ call.model === 'default' ? '默认模型' : call.model }}</span><b>已用 {{ call.elapsed_s }} 秒</b>
     </span>
-    <span v-else class="node-foot">{{ note }}</span>
+    <span v-else class="node-foot">{{ stage.note }}</span>
   </button>
 </template>
 
@@ -44,6 +34,7 @@ const note = computed(() => {
   background:#111d2e; color:#e7eef8; border:1px solid var(--tone); border-radius:13px;
   box-shadow:0 10px 26px #0004; padding:16px; font:inherit; cursor:pointer; text-align:left;
 }
+.planning-node[data-status='completed'] { --tone:#35d6ac; background:#0e2426; }
 .planning-node:is([data-status='planning'],[data-status='designing']) { --tone:#86b6ff; }
 .planning-node:is([data-status='failed'],[data-status='interrupted']) { --tone:#ff8d9b; }
 .planning-node:is([data-status='cancelled'],[data-status='cancel_requested']) { --tone:#a3b4cd; }

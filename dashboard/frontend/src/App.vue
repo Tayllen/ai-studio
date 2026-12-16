@@ -12,6 +12,7 @@ import Designs from './views/Designs.vue'
 import WorkflowView from './views/Workflow.vue'
 import Agents from './views/Agents.vue'
 import Projects from './views/Projects.vue'
+import { startProjectMonitor, stageName } from './services/monitorProjects'
 
 
 import { ref, computed, onMounted, onUnmounted } from 'vue'
@@ -49,13 +50,11 @@ function navigate(next: string, jobId = '') {
 }
 
 const system = ref<any>(null)
-const projects = ref<any[]>([])
-const unavailable = ref<string[]>([])
+const { projects, selected, project: currentProject, monitorError } = startProjectMonitor()
 const services = ref<Record<string, boolean | null>>({})
 const online = ref(false)
 const updated = ref('')
 const history = ref<any[]>([])
-const selected = ref('')
 const error = ref('')
 
 let timer: ReturnType<typeof setTimeout>
@@ -84,13 +83,10 @@ const navigation: {
 
 const activeAgents = computed(() =>
   projects.value.reduce(
-    (sum, p) => sum + p.running, 0
+    (sum, p) => sum + (p.running ?? 0), 0
   )
 )
 
-const currentProject = computed(() =>
-  projects.value.find(p => p.id === selected.value)
-)
 
 const roleNames: Record<string, string> = {
   designer: 'UI 设计',
@@ -120,20 +116,13 @@ async function api(path: string) {
 
 async function refresh() {
   try {
-    const [s, p, v] = await Promise.all([
+    const [s, v] = await Promise.all([
       api('/api/system'),
-      api('/api/projects'),
       api('/api/services')
     ])
 
     system.value = s
-    projects.value = p.projects
-    unavailable.value = p.unavailable
     services.value = v
-
-    if (!projects.value.some(p => p.id === selected.value)) {
-      selected.value = projects.value[0]?.id || ''
-    }
 
     history.value.push({
       time: new Date().toLocaleTimeString(),
@@ -416,23 +405,27 @@ const memoryChart = computed(() =>
 
         <el-select
           v-model="selected"
+          aria-label="总览当前项目"
           placeholder="暂无项目"
           style="width:100%"
         >
           <el-option
             v-for="project in projects"
             :key="project.id"
-            :label="project.id"
+            :label="project.label"
             :value="project.id"
           />
         </el-select>
 
-        <div v-if="currentProject" class="project-info">
+        <p v-if="currentProject?.job" data-testid="overview-stage">
+          {{ currentProject.job.title }} · {{ stageName(currentProject.job) }}
+        </p>
+        <div v-if="currentProject?.ready && currentProject.progress != null" class="project-info">
 
           <div class="number">{{ currentProject.progress }}%</div>
 
           <el-tag>
-            {{ statusNames[currentProject.status] || currentProject.status }}
+            {{ statusNames[currentProject.status ?? ''] || currentProject.status || '—' }}
           </el-tag>
 
           <el-progress :percentage="currentProject.progress" />
@@ -448,11 +441,8 @@ const memoryChart = computed(() =>
 
         </div>
 
-        <p v-else class="muted">暂无可读取的开发项目。</p>
-
-        <p v-if="unavailable.length" class="red">
-          {{ unavailable.length }} 个项目暂时无法读取
-        </p>
+        <p v-else class="muted">{{ currentProject ? '当前项目尚无代码任务统计。' : '暂无可读取的开发项目。' }}</p>
+        <p v-if="monitorError" class="red">{{ monitorError }}</p>
 
       </section>
 
@@ -460,7 +450,7 @@ const memoryChart = computed(() =>
 
         <h2><Bot :size="18" /> Agent 任务进度</h2>
 
-        <div v-if="currentProject" class="agent-grid">
+        <div v-if="currentProject?.ready" class="agent-grid">
 
           <div
             class="card"
@@ -479,7 +469,7 @@ const memoryChart = computed(() =>
             <p>{{ agent.completed }} / {{ agent.total }} 个任务完成</p>
 
             <small>
-              {{ agent.current_tasks.join(' / ') || '暂无运行任务' }}
+              {{ agent.current_tasks?.join(' / ') || '暂无运行任务' }}
             </small>
 
           </div>

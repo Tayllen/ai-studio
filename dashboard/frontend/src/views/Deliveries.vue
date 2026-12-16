@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { Copy, Download, FileText, RefreshCw, Search, ShieldCheck } from 'lucide-vue-next'
+import { useMonitorProjects } from '../services/monitorProjects'
 import DeliveryFileTree from '../components/DeliveryFileTree.vue'
 import DeliveryReport from '../components/DeliveryReport.vue'
 import {
@@ -12,7 +13,19 @@ import {
 type Operation = 'preview' | 'download'
 const catalog = ref<Catalog | null>(null)
 const summary = computed(() => catalog.value?.summary)
-const releases = computed(() => catalog.value?.releases ?? [])
+const { selected: activeId, project: active, projects, ready, monitorError } = useMonitorProjects()
+const allHistory = ref(false)
+const historyVisible = computed(() => allHistory.value || (ready.value && !activeId.value && !monitorError.value))
+const boundId = computed(() => {
+  const p = active.value
+  if (!p || (p.job && p.job.project_id !== p.id)) return ''
+  return p.id
+})
+function belongs(row: Release) {
+  return historyVisible.value || (!!boundId.value && row.project_id === boundId.value &&
+    (row.job_id == null || !active.value?.job || row.job_id === activeId.value))
+}
+const releases = computed(() => (catalog.value?.releases ?? []).filter(belongs))
 const query = ref('')
 const selected = shallowRef<Release | null>(null)
 const detail = shallowRef<Delivery | null>(null)
@@ -65,8 +78,10 @@ async function refresh() {
   clearDetail()
   selected.value = null
   catalog.value = null
-  loading.value = true
   listError.value = ''
+  loading.value = false
+  if (!historyVisible.value && !boundId.value) return
+  loading.value = true
   try {
     const result: Catalog = await (await request('/api/deliveries', task.signal)).json()
     if (task.signal.aborted) return
@@ -82,6 +97,7 @@ async function refresh() {
 }
 
 async function inspect(row: Release) {
+  if (!belongs(row)) return
   clearDetail()
   const task = inspection = new AbortController()
   if (!sameRelease(row, selected.value)) tab.value = 'report'
@@ -91,7 +107,7 @@ async function inspect(row: Release) {
   try {
     const data: Delivery = await (await request(releaseURL(row), task.signal)).json()
     if (task.signal.aborted) return
-    if (!data || !sameRelease(row, data) || !Object.hasOwn(integrityLabels, data.integrity) ||
+    if (!data || !sameRelease(row, data) || !belongs(data) || !Object.hasOwn(integrityLabels, data.integrity) ||
         ![data.files, data.issues, data.models, data.build, data.tests, data.repairs].every(Array.isArray)) {
       throw new DeliveryError('版本信息不匹配或不完整，请重新校验。')
     }
@@ -191,6 +207,19 @@ async function access(kind: Operation) {
   }
 }
 
+function chooseScope(id: string) {
+  if (id) activeId.value = id
+  allHistory.value = !id
+}
+
+// Abort pending catalog, integrity, preview and download operations even
+// during A → B → A. Never auto-open the first release of another job.
+watch(activeId, () => { allHistory.value = false }, { flush: 'sync' })
+watch([activeId, historyVisible, boundId, () => active.value?.job?.status === 'completed'], () => {
+  query.value = ''
+  tab.value = 'report'
+  void refresh()
+}, { flush: 'sync' })
 onMounted(refresh)
 onBeforeUnmount(() => {
   listing?.abort()
@@ -205,10 +234,21 @@ onBeforeUnmount(() => {
       <button :disabled="loading" @click="refresh"><RefreshCw :size="15" />刷新列表</button>
     </header>
 
-    <p v-if="loading" role="status" class="card empty">正在读取交付记录…</p>
+    <label v-if="projects.length" class="bar card scope">当前项目
+      <select aria-label="交付当前项目" :value="historyVisible ? '' : activeId"
+        @change="chooseScope(($event.target as HTMLSelectElement).value)">
+        <option v-for="row in projects" :key="row.id" :value="row.id">{{ row.label }}</option>
+        <option value="">全部历史交付</option>
+      </select>
+    </label>
+    <p v-if="monitorError" class="problem" role="alert">{{ monitorError }}</p>
+    <p v-if="!historyVisible && !boundId" class="card empty" data-testid="delivery-empty">
+      {{ activeId ? '当前项目暂无交付记录。' : '正在读取当前项目…' }}
+    </p>
+    <p v-else-if="loading" role="status" class="card empty">正在读取交付记录…</p>
     <p v-else-if="listError" class="problem" role="alert">{{ listError }}</p>
     <template v-else-if="summary">
-      <dl class="card totals" aria-label="交付概览">
+      <dl v-if="historyVisible" class="card totals" aria-label="交付概览">
         <div><dt>交付项目</dt><dd>{{ summary.projects ?? '—' }}</dd></div>
         <div><dt>交付版本</dt><dd>{{ summary.releases ?? '—' }}</dd></div>
         <div><dt>交付文件</dt><dd>{{ summary.files ?? '—' }}</dd></div>
@@ -218,11 +258,13 @@ onBeforeUnmount(() => {
           <span v-if="summary.success_rate != null" class="track" aria-hidden="true"><i :style="{ width: `${summary.success_rate}%` }" /></span>
         </div>
       </dl>
-      <div v-if="summary.truncated || summary.unavailable" class="warning" role="status">
+      <div v-if="historyVisible && (summary.truncated || summary.unavailable)" class="warning" role="status">
         <span v-if="summary.unavailable">{{ summary.unavailable }} 个版本不可用。</span>
         <span v-if="summary.truncated">部分记录未纳入列表，统计可能不完整。</span>
       </div>
-      <p v-if="!releases.length" class="card empty">暂无交付记录</p>
+      <p v-if="!releases.length" class="card empty" data-testid="delivery-empty">
+        {{ historyVisible ? '暂无交付记录' : '当前项目暂无交付记录。' }}
+      </p>
       <div v-else class="workspace">
         <aside class="card recent" aria-label="最近交付">
           <div class="bar"><h2>最近交付</h2><small>{{ filtered.length }} / {{ releases.length }}</small></div>
@@ -313,6 +355,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.scope { margin: 18px 0; gap: 12px; padding: 16px; font-weight: 600; }
+.scope select { flex: 1; min-width: 0; min-height: 36px; max-width: 100%; }
 .deliveries {
   --ink: #e7eef8;
   --muted: #a4b1c4;

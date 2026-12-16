@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, watch, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Rocket, Plus, ClipboardList } from 'lucide-vue-next'
 import { api } from '../services/api'
-import { rememberSubmitted } from '../services/monitorProjects'
+import { rememberSubmitted, useMonitorProjects } from '../services/monitorProjects'
 
 const emit = defineEmits<{ 'open-design': [jobId: string] }>()
 
+const { selected: activeId, project: active } = useMonitorProjects()
 const title = ref('')
 const requirement = ref('')
 const jobs = ref<any[]>([])
@@ -61,12 +62,25 @@ let stream: EventSource | undefined
 let selected = ''
 let selectionVersion = 0
 
+// Keep the queue browsable without implicitly fetching a requirement or
+// starting an event stream just because the global project changed.
+watch(activeId, () => {
+  ++selectionVersion
+  closeStream()
+  selected = ''
+  streamState.value = ''
+  workflow.value = detail.value = null
+  error.value = ''
+}, { flush: 'sync' })
+
 function needsDesignReview(plan: any) {
   return plan?.design_review?.enabled === true
 }
 
 function openDesign(job: any) {
-  if (designStages.includes(job.status)) emit('open-design', job.id)
+  if (!designStages.includes(job.status)) return
+  activeId.value = job.id
+  emit('open-design', job.id)
 }
 
 function closeStream() {
@@ -90,12 +104,13 @@ function duration(ms?: number) {
 async function monitor(job: any) {
   if (stopped || job.id !== selected) return
   const id = selected
+  const version = selectionVersion
   const route = '/api/jobs/' + id
   if (settled.includes(job.status) || !window.EventSource) {
     closeStream()
     streamState.value = settled.includes(job.status) ? '最近记录' : '轮询更新'
     const data = await api(route + '/workflow')
-    if (selected === id && !stream) workflow.value = data.workflow
+    if (!stopped && version === selectionVersion && selected === id && !stream) workflow.value = data.workflow
     return
   }
   if (stream) return
@@ -124,17 +139,20 @@ async function monitor(job: any) {
 }
 
 async function refresh() {
-
+  const generation = selectionVersion
   try {
 
     const data = await api('/api/jobs')
 
-    jobs.value = data.jobs
+    if (stopped || generation !== selectionVersion) return
+    const current = active.value?.job
+    jobs.value = current && !data.jobs.some((row: any) => row.id === current.id)
+      ? [current, ...data.jobs] : data.jobs
 
     if (selected) {
       const version = selectionVersion
       const data = await api('/api/jobs/' + selected)
-      if (!stopped && version === selectionVersion) {
+      if (!stopped && version === selectionVersion && data.id === selected) {
         detail.value = data
         await monitor(data)
       }
@@ -144,7 +162,7 @@ async function refresh() {
 
   } catch {
 
-    error.value = '开发任务数据暂时无法读取'
+    if (!stopped && generation === selectionVersion) error.value = '开发任务数据暂时无法读取'
 
   } finally {
 
@@ -155,7 +173,7 @@ async function refresh() {
   }
 }
 
-async function post(path: string, body?: unknown) {
+async function post(path: string, body?: unknown, version?: number) {
 
   let key: string
   try {
@@ -167,7 +185,7 @@ async function post(path: string, body?: unknown) {
   } catch {
     return null
   }
-  if (!key || stopped) return null
+  if (!key || stopped || (version != null && version !== selectionVersion)) return null
 
   const response = await fetch(path, {
     method: 'POST', cache: 'no-store', redirect: 'error', credentials: 'omit',
@@ -229,6 +247,7 @@ async function submit() {
 }
 
 async function openDetail(row: any) {
+  activeId.value = row.id
   closeStream()
   workflow.value = null
   detail.value = null
@@ -237,12 +256,13 @@ async function openDetail(row: any) {
   try {
     const data = await api('/api/jobs/' + row.id)
     if (version !== selectionVersion || stopped) return
+    if (data.id !== row.id) throw new Error('Job mismatch')
     detail.value = data
     await monitor(data)
 
   } catch {
 
-    ElMessage.error('无法读取任务详情')
+    if (!stopped && version === selectionVersion) ElMessage.error('无法读取任务详情')
 
   }
 }
@@ -250,12 +270,13 @@ async function openDetail(row: any) {
 async function action(job: any, name: string) {
   if (designStages.includes(job.status) && name !== 'cancel') return
 
+  const version = selectionVersion
   let plan = job.plan
   // Queue summaries may omit the plan, but the approval prompt needs its review flag.
   if (name === 'approve' && !plan) {
     try {
       const current = await api('/api/jobs/' + job.id)
-      if (stopped) return
+      if (stopped || version !== selectionVersion || current.id !== job.id) return
       if (current.status !== 'awaiting_approval') {
         ElMessage.warning('任务状态已更新，请重新查看任务详情')
         return
@@ -286,11 +307,12 @@ async function action(job: any, name: string) {
 
   try {
 
+    if (stopped || version !== selectionVersion) return
     const updated = await post(
-      '/api/jobs/' + job.id + '/' + name
+      '/api/jobs/' + job.id + '/' + name, undefined, version
     )
 
-    if (!updated || stopped) return
+    if (!updated || stopped || version !== selectionVersion || updated.id !== job.id) return
     if (detail.value?.id === job.id) {
       ++selectionVersion
       detail.value = updated
@@ -355,8 +377,10 @@ onUnmounted(() => {
 
       <h2><ClipboardList :size="19" /> 开发任务队列</h2>
 
+      <p v-if="active" data-testid="development-current">当前项目：{{ active.label }}</p>
       <el-table
         :data="jobs"
+        row-key="id" highlight-current-row :current-row-key="activeId"
         empty-text="暂无开发任务"
         @row-click="openDetail"
       >

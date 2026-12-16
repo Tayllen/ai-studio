@@ -15,12 +15,13 @@ const reports = {
   build: [{ id: 'b', type: 'build' }], tests: [{ id: 't', type: 'tests' }]
 }
 const pending = []
-let projects = [{ id: 'project/A' }, { id: 'B' }]
+const projects = vue.ref(['project/A','B'].map(id => ({ id, label:id, ready:true })))
+const selected = vue.ref('project/A')
+const project = computed(() => projects.value.find(row => row.id === selected.value))
 let timer
 function api(url) {
-  if (url === '/api/projects') return Promise.resolve({ projects })
   if (['/api/quality/project%2FA', '/api/quality/B'].includes(url)) {
-    return Promise.resolve({ reports, latest: { quality: latest, tests: { ...latest, passed: 300 } } })
+    return Promise.resolve({ project_id:decodeURIComponent(url.split('/').at(-1)), reports, latest: { quality: latest, tests: { ...latest, passed: 300 } } })
   }
   return new Promise(resolve => pending.push({ url, resolve }))
 }
@@ -44,6 +45,7 @@ function compile(file, imports) {
 const panel = compile('components/TestPolicy.vue', { vue })
 const page = compile('views/Quality.vue', {
   vue, '../components/TestPolicy.vue': panel, '../services/api': { api },
+  '../services/monitorProjects': { useMonitorProjects: () => ({ projects, selected, project }) },
   'lucide-vue-next': Object.fromEntries(['Hammer', 'FlaskConical', 'ShieldCheck', 'Wrench', 'Package', 'RefreshCw', 'FileCode']
     .map(icon => [icon, () => h('i')]))
 })
@@ -144,7 +146,7 @@ async function test() {
   await answer(staleProject, pass); assert(!dialog().props.modelValue)
   await answer(await open(), pass, reports.quality[1]); assert(!dialog().props.modelValue)
   await answer(await open(), pass); assert.equal(state(), '通过')
-  projects = [{ id: 'B' }]; await timer(); await flush(); assert(!dialog().props.modelValue)
+  projects.value = [{ id: 'B', label:'B', ready:true }]; selected.value = 'B'; await timer(); await flush(); assert(!dialog().props.modelValue)
   const late = await open(); app.unmount(); await answer(late, pass); assert.equal(timer, null)
   console.log('Test policy: compiled Vue, selected quality only, pass/block/missing evidence, legacy, safe reasons, zero, races and cleanup OK')
 }

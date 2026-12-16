@@ -38,10 +38,12 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
     const req = route.request()
     const { origin: host, pathname: path } = new URL(req.url())
     const method = req.method(), headers = req.headers(), body = req.postData()
-    if (host === origin && path.startsWith('/api/designs') && !body?.includes(key) && !req.url().includes(key)) {
+    const monitoring = method === 'GET' && !headers['x-ai-studio-key'] &&
+      (req.url() === origin + '/api/jobs?monitor=true' || /^\/api\/jobs\/job_[a-f0-9]{16}\/plan-summary$/.test(path))
+    if (host === origin && (path.startsWith('/api/designs') || monitoring) && !body?.includes(key) && !req.url().includes(key)) {
       const next = serial.then(async () => {
         const safeHeaders = method === 'POST' ? { 'Content-Type':'application/json', 'X-AI-Studio-Key': headers['x-ai-studio-key'] } : {}
-        bridge.stdin.write(JSON.stringify({ path, method, headers:safeHeaders, body }) + '\n')
+        bridge.stdin.write(JSON.stringify({ path:path + new URL(req.url()).search, method, headers:safeHeaders, body }) + '\n')
         const row = await lines.next()
         if (row.done) throw Error('Design fixture closed unexpectedly')
         const response = JSON.parse(row.value)
@@ -70,7 +72,19 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
     await page.evaluate(() => window.scrollTo(0,0))
     await page.screenshot({path:`${dir}/${name}.png`,animations:'disabled', fullPage:true})
   }
+  async function verifyPlan(stage, statusLabel) {
+    // Wait for the real monitor revision first, then read its plan over ASGI.
+    await page.getByTestId('overview-stage').filter({hasText:statusLabel}).waitFor({state:'attached'})
+    await page.locator('.sidebar .nav').getByText('工作流',{exact:true}).click()
+    await page.locator('[data-testid=planning-node][data-status=completed]').waitFor()
+    await page.locator(`[data-testid=design-stage-node][data-status=${stage}]`).waitFor()
+    await page.locator('.vue-flow__edge[data-id="2:D1:F1"]').waitFor({state:'attached'})
+    assert.equal(await page.locator('[data-testid=task-node][data-status=planned]').count(),2)
+    assert.equal(await page.locator('.vue-flow__edge').count(),1)
+    assert.doesNotMatch(await page.locator('.main').innerText(),/fictional, offline only/)
+  }
   await page.goto(origin)
+  await verifyPlan('awaiting_design','待确认原型')
   await page.locator('.sidebar .nav').getByText('设计中心',{exact:true}).click()
   await authorize('授权预览')
   const frame = page.frameLocator('iframe').first()
@@ -123,5 +137,6 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
   await screenshot('implementation-compare')
   await button(page,'移除截图').click()
   assert.equal(await page.getByRole('img',{ name:'本机成品截图' }).count(),0)
+  await verifyPlan('completed','等待开发')
   assert.deepEqual(errors, [])
 })

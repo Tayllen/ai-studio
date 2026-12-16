@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   Check, Columns2, Download, Image, LockKeyhole, Monitor, Palette, RefreshCw,
   Send, Smartphone, Tablet
 } from 'lucide-vue-next'
+import { useMonitorProjects } from '../services/monitorProjects'
 import DesignFrame from '../components/DesignFrame.vue'
 import {
   checkPreview, DesignError, designPost, listDesigns, matches, savePrototype,
@@ -24,7 +25,8 @@ const states = new Map([
   ['cancelled', '已取消'], ['paused', '已暂停'], ['verifying', '验收中']
 ])
 const jobs = shallowRef<DesignJob[]>([])
-const jobId = ref(props.initialJobId || '')
+const { selected: activeId, project: active, ready: monitorReady } = useMonitorProjects()
+const jobId = ref(activeId.value || props.initialJobId || '')
 const job = computed(() => jobs.value.find(item => item.id === jobId.value))
 const primaryVersion = ref<number | null>(null)
 const compareVersion = ref<number | null>(null)
@@ -130,6 +132,14 @@ function selectJob(id: string, version?: number) {
   locked.value = false
 }
 
+function chooseProject(id: string) {
+  if (jobs.value.some(row => row.id === id)) activeId.value = id
+}
+
+// A project can exist without a prototype. Do not substitute another
+// project's design or keep its authorization, feedback or frame alive.
+watch(activeId, id => selectJob(id), { flush: 'sync' })
+
 function chooseComparison(value: string) {
   cancelOperation()
   compareVersion.value = value === '' ? null : Number(value)
@@ -155,7 +165,7 @@ async function refresh() {
     const before = identity(job.value)
     jobs.value = result
     listError.value = ''
-    if (!jobId.value && result[0]) selectJob(result[0].id)
+    if (!jobId.value && monitorReady.value && !activeId.value && result[0]) chooseProject(result[0].id)
     else if (before !== identity(job.value)) {
       const submitted = locked.value && job.value ? notice.value : ''
       selectJob(jobId.value)
@@ -257,6 +267,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <p v-if="active" data-testid="design-current">当前项目：{{ active.label }}</p>
     <div v-if="listError" class="banner danger" role="alert">{{ listError }}</div>
     <div v-if="!jobs.length" class="card placeholder">
       <Palette :size="34" />
@@ -267,8 +278,8 @@ onBeforeUnmount(() => {
     <template v-else>
       <section class="card selectors" aria-label="选择设计">
         <label>设计任务
-          <select :value="jobId" aria-label="设计任务" @change="selectJob(($event.target as HTMLSelectElement).value)">
-            <option v-if="!job" :value="jobId" disabled>任务暂未进入设计中心</option>
+          <select :value="jobId" aria-label="设计任务" @change="chooseProject(($event.target as HTMLSelectElement).value)">
+            <option v-if="!job" :value="jobId" disabled>{{ active?.job?.title || jobId }} · 暂无原型</option>
             <option v-for="item in jobs" :key="item.id" :value="item.id">
               {{ item.title }} · {{ states.get(item.status) ?? '只读' }} · {{ item.id }}
             </option>
@@ -291,7 +302,7 @@ onBeforeUnmount(() => {
           </select>
         </label>
       </section>
-      <p v-if="!job" class="banner">此任务暂不可用，请稍后刷新或选择其他设计任务。</p>
+      <p v-if="!job" class="banner">当前项目暂无设计记录。你可以等待原型生成，或切换到其他项目。</p>
       <template v-else>
         <section class="card workspace" aria-label="原型工作台">
           <div class="bar title-row">

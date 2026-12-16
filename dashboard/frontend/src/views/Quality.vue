@@ -18,10 +18,10 @@ import {
 } from 'lucide-vue-next'
 
 import { api } from '../services/api'
+import { useMonitorProjects } from '../services/monitorProjects'
 import TestPolicy from '../components/TestPolicy.vue'
 
-const projects = ref<any[]>([])
-const selected = ref('')
+const { projects, selected, project, monitorError } = useMonitorProjects()
 const data = ref<any>(null)
 const detail = ref<any>(null)
 const category = ref('build')
@@ -33,6 +33,7 @@ const loading = ref(false)
 let stopped = false
 let timer: ReturnType<typeof setTimeout>
 let detailRequest = 0
+let listRequest = 0
 
 const categories = [
   {
@@ -141,59 +142,20 @@ function duration(value: any) {
   return value.toFixed(2) + ' s'
 }
 
-async function loadProject() {
-
+async function refresh() {
   const id = selected.value
-
-  if (!id) {
-    data.value = null
-    return
-  }
-
+  const request = ++listRequest
+  if (!id || !project.value?.ready || project.value.id !== id) return
+  const current = () => !stopped && request === listRequest && selected.value === id && project.value?.ready
   try {
-
-    const result = await api(
-      '/api/quality/' + encodeURIComponent(id)
-    )
-
-    if (stopped || selected.value !== id) return
-
+    const result = await api('/api/quality/' + encodeURIComponent(id))
+    if (!current()) return
+    if (result?.project_id !== id || !result.reports || !result.latest) throw new Error('Report mismatch')
     data.value = result
     updated.value = new Date().toLocaleTimeString()
     error.value = ''
-
   } catch {
-
-    if (selected.value === id) {
-      error.value = '质量报告暂时无法读取。'
-    }
-
-  }
-}
-
-async function refresh() {
-
-  try {
-
-    const result = await api('/api/projects')
-
-    if (stopped) return
-
-    projects.value = result.projects
-
-    if (!projects.value.some(
-      p => p.id === selected.value
-    )) {
-      selected.value = projects.value[0]?.id || ''
-      data.value = null
-    }
-
-    await loadProject()
-
-  } catch {
-
-    error.value = '项目列表读取失败。'
-
+    if (current()) error.value = '质量报告暂时无法读取。'
   }
 }
 
@@ -208,17 +170,20 @@ async function loop() {
 
 // Both tabs and summary cards change category. Invalidate in-flight reads
 // even if the user immediately switches back to the original selection.
-watch([selected, category], () => {
+watch([selected, category, () => project.value?.ready], () => {
   detailRequest++
   loading.value = false
   detail.value = null
   dialog.value = false
 }, { flush: 'sync' })
 
-function changeProject() {
+// A new job does not have reports until its own workspace is available.
+// Guard both the polling request and modal against late A → B → A replies.
+watch([selected, () => project.value?.ready], () => {
   data.value = null
-  loadProject()
-}
+  updated.value = error.value = ''
+  void refresh()
+}, { flush: 'sync' })
 
 async function openReport(row: any) {
 
@@ -306,7 +271,7 @@ onUnmounted(() => {
 
       <el-select
         v-model="selected"
-        @change="changeProject"
+        aria-label="编译测试当前项目"
         placeholder="暂无项目"
         style="width:100%"
       >
@@ -314,16 +279,18 @@ onUnmounted(() => {
         <el-option
           v-for="project in projects"
           :key="project.id"
-          :label="project.id"
+          :label="project.label"
           :value="project.id"
         />
 
       </el-select>
 
-      <p>最后更新：{{ updated || '等待采集' }}</p>
+      <p v-if="project && !project.ready" data-testid="quality-empty">当前项目暂无编译、测试或交付报告。</p>
+      <p v-else>最后更新：{{ updated || '等待采集' }}</p>
 
     </section>
 
+    <p v-if="monitorError" class="red">{{ monitorError }}</p>
     <p v-if="error" class="red">{{ error }}</p>
 
     <div class="quality-grid section">

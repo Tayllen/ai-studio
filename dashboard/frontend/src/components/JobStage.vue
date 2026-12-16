@@ -2,13 +2,14 @@
 import { computed } from 'vue'
 import { Activity, CircleAlert, CircleCheck, Clock3 } from 'lucide-vue-next'
 import { stageName, type MonitorJob } from '../services/monitorProjects'
+import type { DesignStage } from '../services/planSummary'
 
-const props = defineProps<{ job: MonitorJob; ready: boolean; showSteps?: boolean }>()
+const props = defineProps<{ job: MonitorJob; ready: boolean; showSteps?: boolean; designStage?: DesignStage | null }>()
 
 const notes: Record<string, string> = {
   queued: '任务已登记，等待项目经理开始规划。',
   planning: '项目经理正在分析需求并拆分任务，方案生成后进入人工审批。',
-  awaiting_approval: '方案已生成，请在「开发任务」中审核。',
+  awaiting_approval: '项目经理已完成规划。请在「开发任务」中审批方案，开发任务尚未开始。',
   design_queued: '方案已通过，等待设计师生成原型。',
   designing: '设计师正在生成原型，完成后可在「设计中心」预览。',
   awaiting_design: '请在「设计中心」预览原型，确认或提出修改意见。',
@@ -33,6 +34,7 @@ function clock(seconds: number) {
 }
 const label = computed(() => stageName(props.job))
 const note = computed(() => {
+  if (props.designStage === 'failed') return '原型设计失败，开发计划已保存。请在「开发任务」中查看原因并重试。'
   if (props.job.status === 'failed' && props.job.failure_kind === 'planning_deadline') {
     return '本地规划时限已到，未取得完整方案。可在「系统设置」检查规划时限，未自动重试。'
   }
@@ -58,12 +60,12 @@ const updated = computed(() => {
 // This is a stage guide, not a fabricated DAG or a predicted percentage.
 const steps = computed(() => {
   const state = props.job.status
-  const design = ['design_queued', 'designing', 'awaiting_design'].includes(state)
+  const design = !!props.designStage || ['design_queued', 'designing', 'awaiting_design'].includes(state)
   const items = [
     { name: '排队', current: state === 'queued' },
     { name: '项目规划', current: state === 'planning' || (state === 'failed' && props.job.has_plan === false && !props.job.project_id) },
     { name: '方案审批', current: state === 'awaiting_approval' },
-    ...(design ? [{ name: '原型设计', current: state !== 'awaiting_design' },
+    ...(design ? [{ name: '原型设计', current: ['design_queued', 'designing'].includes(state) || props.designStage === 'failed' },
       { name: '原型确认', current: state === 'awaiting_design' }] : []),
     { name: '开发', current: ['approved', 'developing'].includes(state) }
   ]

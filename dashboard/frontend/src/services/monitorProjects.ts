@@ -1,4 +1,4 @@
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { api } from './api'
 
 export interface MonitorJob {
@@ -31,7 +31,7 @@ interface Workspace {
   blocked?: number
   failed?: number
   progress?: number
-  agents: Record<string, unknown>
+  agents: Record<string, { progress?: number; completed?: number; total?: number; current_tasks?: string[] }>
 }
 
 export interface MonitorProject extends Workspace {
@@ -104,8 +104,13 @@ export function mergeProjects(jobs: MonitorJob[], folders: Workspace[]): Monitor
   return [...rows.values()]
 }
 
-// These views are mounted alternately. Share only monitor summaries and
-// the user's selection in this tab, never a requirement, plan or control key.
+// One monitor owned by App. Share only sanitized summaries. A selection can
+// predate its workspace, report or release; never look up a project by title.
+const storageKey = 'ai-studio:current-project'
+const jobError = ref('')
+const folderError = ref('')
+const monitorError = computed(() => [jobError.value, folderError.value].filter(Boolean).join(' '))
+const ready = ref(false)
 const selected = ref('')
 const jobs = shallowRef<MonitorJob[]>([])
 const folders = shallowRef<Workspace[]>([])
@@ -113,6 +118,15 @@ const projects = computed(() => mergeProjects(jobs.value, folders.value))
 const project = computed(() => projects.value.find(row => row.id === selected.value))
 const channelName = 'ai-studio:job-created'
 let revision = 0
+let submitted = ''
+
+function restored() {
+  try { return sessionStorage.getItem(storageKey) ?? '' } catch { return '' }
+}
+
+export function useMonitorProjects() {
+  return { projects, selected, project, monitorError, ready }
+}
 
 function listen() {
   try { return new BroadcastChannel(channelName) } catch { return null }
@@ -122,24 +136,37 @@ export function rememberSubmitted(job: MonitorJob) {
   const row = summary(job)
   revision++
   jobs.value = [row, ...jobs.value.filter(j => j.id !== row.id)]
-  if (!selected.value) selected.value = row.id
+  submitted = row.id
+  selected.value = row.id
   // Other tabs re-read their own authenticated origin. No job data is broadcast.
   const channel = listen()
   channel?.postMessage('refresh')
   channel?.close()
 }
 
-export function useMonitorProjects() {
-  const jobError = ref('')
-  const folderError = ref('')
-  const monitorError = computed(() => [jobError.value, folderError.value].filter(Boolean).join(' '))
+export function startProjectMonitor() {
+  const restoreId = restored()
+  watch(selected, id => {
+    try {
+      if (id) sessionStorage.setItem(storageKey, id)
+      else sessionStorage.removeItem(storageKey)
+    } catch { /* Storage disabled: in-memory selection still works. */ }
+  }, { flush: 'sync' })
   let stopped = false, pending = false, again = false, jobsChecked = false, foldersChecked = false
+  let initialNotice = false
   let jobTimer: ReturnType<typeof setTimeout>, folderTimer: ReturnType<typeof setTimeout>
   let channel: BroadcastChannel | null = null
 
   function reconcile() {
     // A slow or failed source must not switch away from a still-selected row.
-    if (!selected.value || (jobsChecked && foldersChecked && !project.value && !monitorError.value)) {
+    if (!jobsChecked) return
+    if (foldersChecked) ready.value = true
+    if (selected.value && (project.value || monitorError.value || !ready.value)) return
+    if (!selected.value && restoreId && projects.value.some(row => row.id === restoreId)) {
+      selected.value = restoreId
+    } else if (!selected.value && restoreId && monitorError.value) {
+      return // A missing source is not evidence that the saved project disappeared.
+    } else if (ready.value || (!restoreId && jobs.value.length)) {
       selected.value = projects.value[0]?.id || ''
     }
   }
@@ -154,7 +181,21 @@ export function useMonitorProjects() {
       const data = await api<{ jobs: MonitorJob[] }>('/api/jobs?monitor=true')
       if (stopped || before !== revision) return
       if (!Array.isArray(data.jobs)) throw new Error('jobs')
-      jobs.value = data.jobs.map(summary)
+      const rows = data.jobs.map(summary)
+      // Server orders by creation, not activity. Switching is edge-triggered:
+      // do not undo a manual selection on the next poll or notification.
+      const head = rows[0]
+      const previous = jobs.value[0]
+      // A failed/discarded first read is not an empty baseline. A genuine
+      // creation notice arriving during that read must still win over restore.
+      const created = head && !jobs.value.some(j => j.id === head.id) &&
+        (jobsChecked ? !previous || head.created_at >= previous.created_at : initialNotice)
+      jobsChecked = true
+      initialNotice = false
+      if (submitted && rows.some(j => j.id === submitted)) submitted = ''
+      const pendingRow = submitted && jobs.value.find(j => j.id === submitted)
+      jobs.value = pendingRow ? [pendingRow, ...rows] : rows
+      if (created && !pendingRow) selected.value = head.id
       jobError.value = ''
     } catch {
       if (!stopped && before === revision) {
@@ -170,7 +211,6 @@ export function useMonitorProjects() {
     } finally {
       pending = false
       if (!stopped) {
-        jobsChecked = true
         reconcile()
         jobTimer = setTimeout(refreshJobs, again || before !== revision ? 0 : 2000)
         again = false
@@ -202,7 +242,12 @@ export function useMonitorProjects() {
 
   onMounted(() => {
     channel = listen()
-    if (channel) channel.onmessage = e => { if (e.data === 'refresh') void refreshJobs() }
+    if (channel) channel.onmessage = e => {
+      if (e.data !== 'refresh') return
+      if (!jobsChecked) initialNotice = true
+      revision++ // discard any response begun before submission
+      void refreshJobs()
+    }
     void refreshJobs()
     void refreshFolders()
   })
@@ -212,5 +257,5 @@ export function useMonitorProjects() {
     clearTimeout(folderTimer)
     channel?.close()
   })
-  return { projects, selected, project, monitorError }
+  return useMonitorProjects()
 }

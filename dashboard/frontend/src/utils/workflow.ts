@@ -3,9 +3,14 @@ export interface Task {
   title: string
   role: string
   status: string
-  attempts: number
+  attempts?: number
   dependencies: string[]
   updated_at?: string
+  source?: 'plan' | 'workspace'
+  deliverables?: string[]
+  elapsed_ms?: number | null
+  wait_ms?: number | null
+  issue?: { message: string; line?: number; column?: number }
 }
 
 export const roleNames: Record<string, string> = {
@@ -20,6 +25,8 @@ export const roleNames: Record<string, string> = {
 }
 
 export const stateNames: Record<string, string> = {
+  planned: '待执行', approved: '等待开发', unknown: '执行状态未知', paused: '已暂停', stopped: '已停止',
+  pause_requested: '正在暂停', cancel_requested: '正在取消',
   pending: '等待执行',
   running: '执行中',
   completed: '已完成',
@@ -30,6 +37,7 @@ export const stateNames: Record<string, string> = {
 export function stateColor(status: string): string {
 
   const colors: Record<string, string> = {
+    planned: '#97aac5', unknown: '#91a2ba', paused: '#f6bd60', stopped: '#aab7c6',
     pending: '#8190a7',
     running: '#5797ff',
     completed: '#35d6ac',
@@ -40,7 +48,15 @@ export function stateColor(status: string): string {
   return colors[status] || '#8190a7'
 }
 
-export function layoutTasks(tasks: Task[]) {
+// For an edge spanning multiple columns, use the 36px gutter between
+// 148px task rows instead of drawing a line behind an unrelated card.
+export function dependencyPath(p: { sourceX: number; sourceY: number; targetX: number; targetY: number }) {
+  const { sourceX: x, sourceY: y, targetX: end, targetY: bottom } = p
+  const lane = Math.min(y, bottom) - 92
+  return `M${x},${y} H${x + 14} V${lane} H${end - 14} V${bottom} H${end}`
+}
+
+export function layoutTasks(tasks: Task[], offsetY = 0) {
 
   const levels = new Map<string, number>()
 
@@ -107,12 +123,12 @@ export function layoutTasks(tasks: Task[]) {
       id: task.id,
       type: 'agentTask',
       position: {
-        x: level * 320,
-        y: row * 180
+        x: level * 334,
+        y: row * 184 + offsetY
       },
       data: {
         ...task,
-        roleName: roleNames[task.role] || task.role
+        roleName: Object.hasOwn(roleNames, task.role) ? roleNames[task.role] : task.role
       }
     }
   })
@@ -123,11 +139,11 @@ export function layoutTasks(tasks: Task[]) {
     (task.dependencies || [])
       .filter(dep => ids.has(dep))
       .map(dep => ({
-        id: `${dep}-${task.id}`,
+        id: `${dep.length}:${dep}:${task.id}`,
         source: dep,
         target: task.id,
         animated: task.status === 'running',
-        type: 'smoothstep',
+        type: (levels.get(task.id) ?? 0) - (levels.get(dep) ?? 0) > 1 ? 'detour' : 'smoothstep',
         style: {
           stroke: stateColor(task.status),
           strokeWidth: 2

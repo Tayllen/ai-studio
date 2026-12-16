@@ -50,10 +50,14 @@ async def run():
         assert len(security.CONTROL_KEY) == 36
         app = FastAPI()
         app.include_router(designs.router)
+        app.include_router(jobs.router)
         store = jobs.store
         ident = store.submit('拾光书店 · 界面评审示例', 'fictional, offline only')['id']
         store.claim_next()
-        store.save_plan(ident, {'targets':['web'], 'tasks':[]})
+        store.save_plan(ident, {'targets': ['web'], 'tasks': [
+            dict(id='D1', role='designer', title='图书卡片规范', dependencies=[], deliverables=['design/card.md']),
+            dict(id='F1', role='frontend_web', title='书店首页', dependencies=['D1'], deliverables=['frontend/web/book.vue']),
+        ]})
         assert store.approve(ident)
 
         def generate(revised):
@@ -67,7 +71,9 @@ async def run():
             for line in sys.stdin:
                 payload = json.loads(line)
                 path = payload['path']
-                assert path == '/api/designs' or path.startswith('/api/designs/'+ident+'/')
+                assert (path == '/api/designs' or path.startswith('/api/designs/'+ident+'/')
+                        or (payload['method'] == 'GET' and path in
+                            ('/api/jobs?monitor=true', f'/api/jobs/{ident}/plan-summary')))
                 resp = await client.request(payload['method'],path,headers=payload['headers'],content=payload.get('body'))
                 if resp.is_success and path.endswith('/revise'):
                     generate(True)

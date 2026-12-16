@@ -25,6 +25,8 @@ const browser = {
 }
 const imports = {
   vue,
+  '../services/monitorProjects': { useMonitorProjects: () => ({ projects:vue.ref([]),
+    selected:vue.ref(''), project:vue.ref(), ready:vue.ref(true), monitorError:vue.ref('') }) },
   'element-plus': { ElMessageBox: { prompt: (_, title, options) =>
     new Promise((resolve, reject) => prompts.push({ title, options, resolve, reject })) } },
   'lucide-vue-next': Object.fromEntries(['Copy', 'Download', 'FileText', 'RefreshCw', 'Search', 'ShieldCheck']

@@ -39,6 +39,7 @@ test('design state: single-use authorization, latest-only writes, index changes 
   const { posts, jobs } = fixture
   let mount, dispose, pending, answer, prompts = 0, calls = 0
   const imports = {
+    '../services/monitorProjects': { useMonitorProjects: () => ({ selected: vue.ref('review'), project: vue.ref(), ready: vue.ref(true) }) },
     vue: { ...vue, onMounted: fn => { mount = fn }, onBeforeUnmount: fn => { dispose = fn } },
     'lucide-vue-next': {}, 'element-plus': { ElMessageBox: { prompt: async (_, title, options) => {
       prompts++

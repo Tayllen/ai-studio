@@ -31,6 +31,9 @@ export function createDesignFixture(files, key) {
 
   function reply(req) {
     const { url, method, headers = {}, body: raw } = req
+    if (url === origin + '/api/jobs?monitor=true' && method === 'GET' && !Object.keys(headers).some(k => /^(x-ai-studio-key|authorization|cookie)$/i.test(k))) {
+      return { json: { jobs: jobs.map(({id,title,updated_at,status}) => ({id,title,updated_at,status,created_at:updated_at,project_id:null,has_plan:true})) } }
+    }
     if (typeof url !== 'string' || !(url === origin || url.startsWith(origin + '/')) ||
         /[?#]/.test(url) || url.includes(key) || (raw != null && (typeof raw !== 'string' || raw.includes(key)))) return null
     const path = url.slice(origin.length)

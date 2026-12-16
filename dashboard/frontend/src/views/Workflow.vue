@@ -4,11 +4,13 @@ import {
   ref,
   shallowRef,
   watch,
-  nextTick
+  nextTick,
+  onBeforeUnmount
 } from 'vue'
 
 import {
   VueFlow,
+  BaseEdge,
   useVueFlow
 } from '@vue-flow/core'
 
@@ -27,12 +29,16 @@ import PlanningNode from '../components/PlanningNode.vue'
 
 import {
   layoutTasks,
+  dependencyPath,
   stateNames,
-  roleNames
+  roleNames,
+  type Task
 } from '../utils/workflow'
 
 import { api } from '../services/api'
-import { planningFailure, stageName, useMonitorProjects } from '../services/monitorProjects'
+import { useMonitorProjects } from '../services/monitorProjects'
+import { usePlanSummary } from '../services/planSummary'
+import { phaseNodes, workspaceTasks, mergedTasks } from '../utils/planGraph'
 import JobStage from '../components/JobStage.vue'
 
 import '@vue-flow/core/dist/style.css'
@@ -41,34 +47,37 @@ import '@vue-flow/controls/dist/style.css'
 import '@vue-flow/minimap/dist/style.css'
 
 const { projects, selected, project, monitorError } = useMonitorProjects()
-const tasks = ref<any[]>([])
-const lifecycle = ref<any>(null)
-const selectedTask = ref<any>(null)
+const { summary, planError, planLoading } = usePlanSummary(project)
+const live = shallowRef<Task[] | null>(null)
+const lifecycle = shallowRef<any>(null)
 const nodes = shallowRef<Node[]>([])
 const edges = shallowRef<Edge[]>([])
 const error = ref('')
 const updated = ref('')
-
+const selectedId = ref('')
+const roleFilter = ref('')
+const detailSection = ref<HTMLElement | null>(null)
 const { fitView, dimensions } = useVueFlow('project-workflow')
-
-// The pre-workspace graph represents one observed stage. It is never passed
-// through layoutTasks and has no invented tasks, attempts or dependency edges.
-const planning = computed(() => {
-  const row = project.value
-  const job = row?.job
-  if (!job || row.ready) return null
-  const design = ['design_queued', 'designing', 'awaiting_design'].includes(job.status)
-  const earlyStop = ['failed', 'interrupted', 'cancelled', 'cancel_requested'].includes(job.status)
-    && !job.project_id && job.has_plan !== true
-  if (!design && !earlyStop && !['queued', 'planning', 'awaiting_approval'].includes(job.status)) return null
-  const role = design ? 'designer' as const : 'manager' as const
-  return { id: `stage:${role}:${job.id}`, role, job }
+const projectId = computed(() => project.value?.id)
+const jobStatus = computed(() => project.value?.job?.status)
+const phases = computed(() => phaseNodes(project.value?.job, summary.value))
+const phaseKey = computed(() => phases.value.map(phase => phase.id).join('|'))
+const tasks = computed(() => mergedTasks(jobStatus.value, summary.value, live.value, !!project.value?.job?.project_id))
+// A chain can span 100 columns of 334px. Fit even on a phone, but retain
+// the original zoom floor for small graphs. The task list stays readable.
+const minZoom = computed(() => Math.min(0.1, 0.5 / Math.max(1, tasks.value.length)))
+// Filter only the accessible text list; never remove nodes or dependencies.
+const roleCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const { role } of tasks.value) counts.set(role, (counts.get(role) ?? 0) + 1)
+  return counts
 })
-const planningSelected = ref(false)
-const canvasKey = computed(() => project.value?.ready ? `workspace:${project.value.id}` : planning.value?.id || '')
-
-let lastProject = ''
-let topology = ''
+const visibleTasks = computed(() => roleFilter.value
+  ? tasks.value.filter(task => task.role === roleFilter.value) : tasks.value)
+const selectedPhase = computed(() => phases.value.find(phase => phase.id === selectedId.value))
+const selectedTask = computed(() => tasks.value.find(task => task.id === selectedId.value))
+const compact = computed(() => phases.value.length === 1 && !tasks.value.length)
+const canvasKey = computed(() => !!(phases.value.length || project.value?.ready))
 
 const stages: Record<string, string> = {
   approved: '等待开发', completed: '已完成', failed: '失败', pause_requested: '正在暂停', cancel_requested: '正在取消',
@@ -79,27 +88,61 @@ const stages: Record<string, string> = {
   pipeline_failed: '交付失败', pause: '等待暂停', cancel: '等待取消'
 }
 function currentStage(run: any) {
-  const key = run.job_status || run.request || (run.status === 'running' ? run.stage : run.status)
+  const key = jobStatus.value || run.job_status || run.request || (run.status === 'running' ? run.stage : run.status)
   return stages[key] || key
 }
 
 function openTask({ node }: NodeMouseEvent) {
-  if (node.type === 'planning') {
-    planningSelected.value = planning.value?.id === node.id
-    return
-  }
-  if (project.value?.ready) selectedTask.value = tasks.value.find(task => task.id === node.id) || null
+  if (node.data.projectId === projectId.value) selectedId.value = node.id
+}
+
+async function inspectNode(id: string) {
+  selectedId.value = id
+  await nextTick()
+  if (selectedId.value === id) detailSection.value?.scrollIntoView({ block: 'nearest' })
 }
 
 function resetView() {
-  if (nodes.value.length) void fitView(planning.value ? { padding: 0.1, maxZoom: 1.15 } : { padding: 0.2 })
+  if (nodes.value.length) void fitView({ padding: compact.value ? 0.1 : 0.14, maxZoom: 1.15 })
 }
 
-// Refit the single stage when rotating a phone, but do not recenter on each
-// telemetry refresh or discard the user's zoom on the development graph.
-watch(() => [dimensions.value.width, dimensions.value.height], () => {
-  if (planning.value) resetView()
-}, { flush: 'post' })
+// Only graph structure and viewport changes re-fit the canvas. A clock tick,
+// status change or polling result must not move a user-positioned node.
+let topology = ''
+let frame = 0
+function scheduleFit() {
+  cancelAnimationFrame(frame)
+  frame = requestAnimationFrame(resetView)
+}
+onBeforeUnmount(() => cancelAnimationFrame(frame))
+watch(() => [dimensions.value.width, dimensions.value.height], scheduleFit, { flush: 'post' })
+watch(projectId, () => { selectedId.value = ''; roleFilter.value = '' }, { flush: 'sync' })
+watch(roleFilter, role => {
+  if (role && selectedTask.value && selectedTask.value.role !== role) selectedId.value = ''
+})
+watch(roleCounts, counts => {
+  if (counts.size && roleFilter.value && !counts.has(roleFilter.value)) roleFilter.value = ''
+})
+watch([projectId, phaseKey, tasks], ([id, phasesKey, rows]) => {
+  const signature = JSON.stringify([id, phasesKey, rows.map(task => [task.id, task.dependencies])])
+  const changed = signature !== topology
+  const positions = new Map(nodes.value.map(n => [n.id, n.position]))
+  const graph = layoutTasks(rows, phases.value.length ? 194 : 0)
+  const stageNodes: Node[] = phases.value.map((stage, index) => ({
+    id: stage.id, type: 'planning', position: { x: index * 334, y: 0 },
+    data: { projectId: id, index, stageId: stage.id },
+    connectable: false, deletable: false, focusable: false
+  }))
+  const taskNodes: Node[] = graph.nodes.map(node => ({
+    ...node, data: { projectId: id, task: node.data }, focusable: false
+  }))
+  nodes.value = [...stageNodes, ...taskNodes].map(node => ({
+    ...node, position: changed ? node.position : positions.get(node.id) ?? node.position
+  }))
+  edges.value = graph.edges
+  topology = signature
+  if (changed) scheduleFit()
+}, { immediate: true })
 
 function reportStatus(report: any) {
 
@@ -112,117 +155,51 @@ function reportStatus(report: any) {
   return report.status || '未知'
 }
 
-async function loadProject(id: string, current: () => boolean) {
-  try {
-
-    const [detail, life] = await Promise.all([
-      api('/api/projects/' + encodeURIComponent(id)),
-      api('/api/projects/' + encodeURIComponent(id) + '/lifecycle')
-    ])
-
-    if (!current()) return
-
-    if (!Array.isArray(detail.tasks) || (detail.id != null && detail.id !== id) ||
-        (life.project_id != null && life.project_id !== id)) throw new Error('Project mismatch')
-
-    const timings = new Map<string, any>((life.workflow?.nodes || []).map((n: any) => [n.id, n]))
-    tasks.value = detail.tasks.map((t: any) => ({ ...t, ...timings.get(t.id) }))
-    lifecycle.value = life
-
-    const graph = layoutTasks(tasks.value)
-
-    const signature = JSON.stringify(
-      detail.tasks.map((task: any) => [
-        task.id, task.dependencies
-      ])
-    )
-
-    const changed =
-      lastProject !== id ||
-      topology !== signature
-
-    const oldPositions = new Map<
-      string,
-      { x: number; y: number }
-    >()
-
-    for (const node of nodes.value) {
-      oldPositions.set(node.id, {
-        x: node.position.x,
-        y: node.position.y
-      })
-    }
-
-    nodes.value = graph.nodes.map(n => ({
-      ...n,
-      position: changed
-        ? n.position
-        : oldPositions.get(n.id) || n.position
-    }))
-
-    edges.value = graph.edges
-
-    if (selectedTask.value) {
-
-      selectedTask.value = tasks.value.find(
-        (task: any) => task.id === selectedTask.value.id
-      ) || null
-    }
-
-    if (changed) {
-
-      lastProject = id
-      topology = signature
-
-      await nextTick()
-      if (!current()) return
-      requestAnimationFrame(() => { if (current()) resetView() })
-    }
-
-    updated.value = new Date().toLocaleTimeString()
-    error.value = ''
-
-  } catch {
-
-    if (current()) error.value = '工作流数据暂时无法读取。'
-  }
-}
-
-// The same Job ID can acquire a workspace while selected. Invalidate the
-// previous generation synchronously, including fast A → B → A selections.
-watch(canvasKey, (key, _, onCleanup) => {
-  selectedTask.value = null
-  planningSelected.value = false
+// A job may be visible long before the folder exists. The revision and
+// per-watch disposal flag protect both success and error paths, including ABA.
+const workspaceKey = computed(() => {
+  const row = project.value
+  if (!row?.ready || ['queued', 'planning', 'awaiting_approval', 'design_queued', 'designing', 'awaiting_design']
+      .includes(row.job?.status ?? '')) return ''
+  return JSON.stringify([row.id, row.job?.status, row.job?.updated_at])
+})
+watch(workspaceKey, (key, _, onCleanup) => {
+  live.value = null
   lifecycle.value = null
-  nodes.value = []
-  edges.value = []
-  tasks.value = []
-  lastProject = ''
-  topology = ''
   updated.value = ''
   error.value = ''
-  if (!key) return
-
-  const stage = planning.value
-  if (stage) {
-    nodes.value = [{
-      id: stage.id, type: 'planning', position: { x: 0, y: 0 },
-      data: { jobId: stage.job.id, role: stage.role },
-      connectable: false, deletable: false, focusable: false
-    }]
-    return
-  }
-
-  const id = project.value?.id
-  if (!id || !project.value?.ready) return
+  const id = projectId.value
+  if (!key || !id) return
   let disposed = false
   let timer: ReturnType<typeof setTimeout>
-  const current = () => !disposed && canvasKey.value === key
-  const poll = async () => {
-    await loadProject(id, current)
-    if (current()) timer = setTimeout(poll, 5000)
-  }
+  const current = () => !disposed && workspaceKey.value === key
   onCleanup(() => { disposed = true; clearTimeout(timer) })
+  const base = '/api/projects/' + encodeURIComponent(id)
+  async function poll() {
+    try {
+      const [detail, report] = await Promise.all([
+        api<{ id?: string; tasks: Task[] }>(base),
+        api(base + '/lifecycle').catch(() => null)
+      ])
+      if (!current()) return
+      if (!Array.isArray(detail.tasks) || (detail.id != null && detail.id !== id)) throw new Error('Invalid workspace')
+      const life = report && (report.project_id == null || report.project_id === id) &&
+        report.generation && Array.isArray(report.deliveries) ? report : null
+      const samples = Array.isArray(life?.workflow?.nodes) ? life.workflow.nodes : []
+      live.value = workspaceTasks(detail.tasks, samples)
+      lifecycle.value = life
+      error.value = life ? '' : '项目生命周期暂时无法读取，仅显示任务记录。'
+      updated.value = new Date().toLocaleTimeString()
+    } catch {
+      if (!current()) return
+      live.value = null
+      lifecycle.value = null
+      updated.value = ''
+      error.value = '工作流数据暂时无法读取，执行状态未知。'
+    } finally {
+      if (current()) timer = setTimeout(poll, 5000)
+    }
+  }
   void poll()
 }, { immediate: true, flush: 'sync' })
 </script>
@@ -244,8 +221,9 @@ watch(canvasKey, (key, _, onCleanup) => {
 
     </div>
 
-    <p v-if="monitorError" class="red">{{ monitorError }}</p>
-    <p v-if="error" class="red">{{ error }}</p>
+    <p v-if="monitorError" class="red" role="alert" data-testid="workflow-monitor-error">{{ monitorError }}</p>
+    <p v-if="error" class="red" role="alert">{{ error }}</p>
+    <p v-if="planError" class="red" role="alert" data-testid="plan-error">{{ planError }}</p>
 
     <section class="card section">
 
@@ -267,7 +245,8 @@ watch(canvasKey, (key, _, onCleanup) => {
 
       </el-select>
 
-      <JobStage v-if="project?.job" :job="project.job" :ready="project.ready" show-steps />
+      <JobStage v-if="project?.job" :job="project.job" :ready="project.ready" :design-stage="summary?.design_stage" show-steps />
+      <small v-if="planLoading && !planError" role="status">正在读取计划分工…</small>
 
       <div v-if="lifecycle?.workflow" class="workflow-overview">
         <el-tag>{{ currentStage(lifecycle.workflow) }}</el-tag>
@@ -281,7 +260,8 @@ watch(canvasKey, (key, _, onCleanup) => {
         </details>
       </div>
 
-      <div v-if="project?.ready" class="legend">
+      <div v-if="tasks.length" class="legend">
+        <span v-if="phases.length" class="legend-hint">画布首行为项目阶段，不计入开发任务。连线仅表示任务依赖。</span>
 
         <span style="color:#35d6ac">● 已完成</span>
         <span style="color:#5797ff">● 执行中</span>
@@ -289,35 +269,50 @@ watch(canvasKey, (key, _, onCleanup) => {
         <span style="color:#ff657a">● 失败</span>
         <span style="color:#f6bd60">● 阻塞</span>
 
-        <small>更新：{{ updated || '等待采集' }}</small>
+        <small v-if="workspaceKey">执行记录：{{ updated || '等待采集' }}</small>
+        <small v-else>已计划 {{ tasks.length }} 项开发任务</small>
 
       </div>
 
     </section>
 
+    <div v-if="tasks.length && phases.length" class="mobile-phases section" data-testid="mobile-phases"
+      role="group" aria-label="项目阶段摘要">
+      <button v-for="phase in phases" :key="phase.id" type="button" :data-role="phase.role" data-testid="phase-summary"
+        :data-status="phase.status" :aria-pressed="selectedId === phase.id" @click="inspectNode(phase.id)">
+        <span>{{ phase.role === 'manager' ? '项目经理 · 规划' : '设计师 · 原型审核' }}</span>
+        <strong :class="{ green: phase.status === 'completed', red: phase.status === 'failed' }">{{ phase.label }}</strong>
+      </button>
+    </div>
+
     <section v-if="canvasKey" class="flow-container section" data-testid="workflow-canvas"
-      :class="{ 'planning-canvas': planning }" :data-mode="planning ? 'stage' : 'tasks'"
+      :class="{ 'planning-canvas': compact }" :data-mode="workspaceKey ? 'tasks' : tasks.length ? 'plan' : 'stage'"
       :data-project-id="project?.id" aria-label="Agent 工作流画布">
 
       <VueFlow
         id="project-workflow"
         v-model:nodes="nodes"
         v-model:edges="edges"
-        :min-zoom="0.1"
+        :min-zoom="minZoom"
         :max-zoom="2"
         :nodes-connectable="false"
         :delete-key-code="null"
         fit-view-on-init
-        @nodes-initialized="resetView"
+        @nodes-initialized="scheduleFit"
         @node-click="openTask"
       >
 
         <template #node-planning="{ data }">
-          <PlanningNode v-if="planning && data.jobId === planning.job.id" :job="planning.job" :role="planning.role" />
+          <PlanningNode v-if="project?.job && data.projectId === project.id && phases[data.index]?.id === data.stageId"
+            :job="project.job" :stage="phases[data.index]!" />
         </template>
 
         <template #node-agentTask="nodeProps">
-          <AgentTaskNode :data="nodeProps.data" />
+          <AgentTaskNode v-if="nodeProps.data.projectId === projectId" :data="nodeProps.data.task" />
+        </template>
+
+        <template #edge-detour="edge">
+          <BaseEdge :id="edge.id" :path="dependencyPath(edge)" :style="edge.style" />
         </template>
 
         <Background
@@ -328,7 +323,8 @@ watch(canvasKey, (key, _, onCleanup) => {
         <Controls />
 
         <MiniMap
-          v-if="!planning"
+          v-if="tasks.length"
+          node-color="#58728f" mask-color="rgba(4, 12, 22, 0.55)"
           pannable
           zoomable
         />
@@ -337,58 +333,60 @@ watch(canvasKey, (key, _, onCleanup) => {
 
     </section>
 
-    <section v-if="planning && planningSelected" class="card section node-detail" data-testid="planning-detail"
-      :data-job-id="planning.job.id">
-      <h2>{{ planning.role === 'manager' ? '项目经理' : '设计师' }} Agent · 节点详情</h2>
-      <h3>{{ planning.job.title }}</h3>
-      <p>任务编号：{{ planning.job.id }}</p>
-      <p>当前状态：{{ stageName(planning.job) }}</p>
-      <p v-if="planning.job.status === 'failed'" class="red">{{ planningFailure(planning.job) }}</p>
-      <p v-if="planning.job.status === 'planning' && planning.job.planning_call">
-        调用快照：{{ planning.job.planning_call.model === 'default' ? '默认模型' : planning.job.planning_call.model }} · 已用 {{ planning.job.planning_call.elapsed_s }} 秒
+    <details v-if="tasks.length" :key="projectId" class="card section task-list" data-testid="task-list">
+      <summary>开发任务清单 · {{ tasks.length }} 项</summary>
+      <label class="role-filter">按角色查看
+        <select v-model="roleFilter" data-testid="task-role-filter">
+          <option value="">全部角色（{{ tasks.length }}）</option>
+          <option v-for="[role, count] in roleCounts" :key="role" :value="role">
+            {{ roleNames[role] || role }}（{{ count }}）
+          </option>
+        </select>
+      </label>
+      <div class="task-rows" :key="roleFilter" data-testid="task-rows">
+        <button v-for="task in visibleTasks" :key="task.id" type="button" :aria-pressed="selectedId === task.id"
+          :data-task-id="task.id" :data-role="task.role" @click="inspectNode(task.id)">
+          <span><small>{{ roleNames[task.role] || task.role }} · {{ task.id }}</small>{{ task.title }}</span>
+          <span>{{ stateNames[task.status] || task.status }}</span>
+        </button>
+      </div>
+    </details>
+
+    <section v-if="project?.job && selectedPhase" ref="detailSection" class="card section node-detail"
+      :data-testid="selectedPhase.role === 'manager' ? 'planning-detail' : 'design-detail'" :data-job-id="project.job.id">
+      <h2>{{ selectedPhase.role === 'manager' ? '项目经理 Agent · 规划详情' : '设计师 Agent · 原型审核详情' }}</h2>
+      <h3>{{ project.job.title }}</h3>
+      <p>任务编号：{{ project.job.id }}</p>
+      <p>阶段状态：{{ selectedPhase.label }}</p>
+      <p v-if="selectedPhase.status === 'planning' && project.job.planning_call">
+        调用快照：{{ project.job.planning_call.model === 'default' ? '默认模型' : project.job.planning_call.model }} · 已用 {{ project.job.planning_call.elapsed_s }} 秒
       </p>
-      <p v-if="planning.job.updated_at">更新时间：{{ planning.job.updated_at }}</p>
+      <p v-else :class="{ red: selectedPhase.status === 'failed' }">{{ selectedPhase.note }}</p>
+      <p v-if="project.job.updated_at">任务更新时间：{{ project.job.updated_at }}</p>
     </section>
 
-    <section
-      v-if="selectedTask"
-      class="card section node-detail"
-      data-testid="task-detail"
-    >
-
+    <section v-if="selectedTask" ref="detailSection" class="card section node-detail" data-testid="task-detail"
+      :data-project-id="projectId" :data-task-id="selectedTask.id" :data-source="selectedTask.source">
       <h2>任务详情</h2>
-
       <h3>{{ selectedTask.title }}</h3>
-
       <p>编号：{{ selectedTask.id }}</p>
-
-      <p>
-        Agent：
-        {{ roleNames[selectedTask.role] || selectedTask.role }}
-      </p>
-
-      <p>
-        状态：
-        {{ stateNames[selectedTask.status] || selectedTask.status }}
-      </p>
-
-      <p>尝试次数：{{ selectedTask.attempts }}</p>
+      <p>Agent：{{ roleNames[selectedTask.role] || selectedTask.role }} · {{ selectedTask.role }}</p>
+      <p>状态：{{ stateNames[selectedTask.status] || selectedTask.status }}</p>
+      <p v-if="selectedTask.attempts != null">尝试次数：{{ selectedTask.attempts }}</p>
       <p v-if="selectedTask.issue" class="red">
         {{ selectedTask.issue.message }}
         <span v-if="selectedTask.issue.line"> · 第 {{ selectedTask.issue.line }} 行</span>
         <span v-if="selectedTask.issue.column">，第 {{ selectedTask.issue.column }} 列</span>
       </p>
       <p v-if="selectedTask.elapsed_ms != null">
-        就绪等待：{{ selectedTask.wait_ms ?? 0 }} ms · 执行耗时：{{ selectedTask.elapsed_ms }} ms
+        <span v-if="selectedTask.wait_ms != null">就绪等待：{{ selectedTask.wait_ms }} ms · </span>执行耗时：{{ selectedTask.elapsed_ms }} ms
       </p>
-
-      <p>
-        依赖任务：
-        {{ selectedTask.dependencies?.join(', ') || '无' }}
-      </p>
-
-      <p>更新时间：{{ selectedTask.updated_at || '未知' }}</p>
-
+      <p data-testid="task-dependencies">依赖任务：{{ selectedTask.dependencies.join(', ') || '无' }}</p>
+      <div v-if="selectedTask.deliverables" data-testid="task-deliverables">
+        <strong>计划交付文件</strong>
+        <ul><li v-for="path in selectedTask.deliverables" :key="path"><code>{{ path }}</code></li></ul>
+      </div>
+      <p v-if="selectedTask.updated_at">更新时间：{{ selectedTask.updated_at }}</p>
     </section>
 
     <section
@@ -463,8 +461,27 @@ watch(canvasKey, (key, _, onCleanup) => {
   gap:12px;
 }
 
+.mobile-phases { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr)); gap:10px; }
+.mobile-phases button { display:flex; gap:10px; align-items:center; text-align:left; font:inherit; font-size:14px;
+  padding:13px 16px; border-radius:9px; color:#bbcee6; background:#111d2e; border:1px solid #293a53; cursor:pointer; }
+.mobile-phases button::after { content:'›'; margin-left:auto; color:#8dbfff; }
+.mobile-phases button:is(:hover,[aria-pressed='true']) { border-color:#89bcff; }
+.mobile-phases button:focus-visible, .role-filter select:focus-visible { outline:2px solid #89bcff; }
+.role-filter { margin-top:15px; display:flex; align-items:center; gap:12px; font-size:13px; color:#aec4e0; }
+.role-filter select { padding:8px; max-width:66%; border:1px solid #324561; border-radius:7px; color:#ddecff; font:inherit; background:#0d1828; }
+.task-rows { max-height:min(45vh,420px); overflow:auto; scrollbar-color:#405773 transparent; }
+.task-rows small { display:block; color:#93b9ea; margin-bottom:4px; }
 .node-detail { overflow-wrap:anywhere; }
 .node-detail p { margin:8px 0; }
+.node-detail code { color:#abc9ff; }
+.node-detail ul { margin:8px 0; padding-left:20px; }
+.task-list summary { cursor:pointer; color:#aacbff; }
+.task-list button { width:100%; display:flex; gap:12px; justify-content:space-between; text-align:left; background:none;
+  color:inherit; font:inherit; padding:14px 8px; border:0; border-bottom:1px solid #263a51; cursor:pointer; overflow-wrap:anywhere; }
+.task-list button span:last-child { flex-shrink:0; color:#aec4e0; }
+.task-list button[aria-pressed='true'] { background:#192f4a; }
+.task-list button:focus-visible, .task-list summary:focus-visible { outline:2px solid #89bcff; }
+.legend-hint { width:100%; color:#b5c8e0; line-height:1.5; }
 
 .legend {
   display:flex;
@@ -486,6 +503,7 @@ watch(canvasKey, (key, _, onCleanup) => {
   overflow:hidden;
 }
 
+.flow-container :deep(.vue-flow__minimap) { background:#142233; border:1px solid #2d4158; border-radius:8px; overflow:hidden; }
 .planning-canvas { height:clamp(280px,39vh,370px); }
 .planning-canvas :deep(.vue-flow__controls) { display:flex; flex-direction:row; }
 
@@ -515,7 +533,12 @@ watch(canvasKey, (key, _, onCleanup) => {
 @media(max-width:650px) {
   .workflow-header h1 { font-size:23px; }
   .card { padding:14px; }
-  .flow-container:not(.planning-canvas) { height:clamp(340px,60vh,540px); }
+  .flow-container:not(.planning-canvas) { height:clamp(270px,40vh,380px); }
+  .mobile-phases { grid-template-columns:repeat(auto-fit,minmax(125px,1fr)); }
+  .mobile-phases button { display:block; padding:12px; }
+  .mobile-phases button::after { display:none; }
+  .mobile-phases span { font-size:12px; }
+  .mobile-phases strong { display:block; margin-top:6px; font-size:14px; }
   .flow-container :deep(.vue-flow__minimap) { display:none; }
   .legend { gap:10px; }
   .legend small { margin-left:0; width:100%; }

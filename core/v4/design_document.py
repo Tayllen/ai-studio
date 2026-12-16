@@ -1,6 +1,9 @@
 """Static, offline design documents. Only emit markup rebuilt from the allowlists."""
 import json
 import re
+import string
+from collections import Counter
+from itertools import product
 from html import escape, unescape
 from html.parser import HTMLParser
 
@@ -50,7 +53,7 @@ _TOKEN = re.compile(r'''([a-zA-Z0-9_-]+)\(|[a-zA-Z0-9_-]+|"[^"\r\n]*"|'[^'\r\n]*
 
 DESIGN_FORMAT = """只输出一个 JSON 对象，不能有 Markdown 或其他字段。例如：
 {"summary":"移动端日程","css":":root{--brand:#2563eb}.card{display:grid;gap:12px;padding:24px;background:linear-gradient(135deg,#eff6ff,#fff)}a{color:var(--brand)}@media (max-width:640px){.card{padding:12px}}","screens":[{"id":"home","title":"日程","html":"<main class='card'><h1>今天</h1><a href='#detail'>查看会议 →</a></main>"},{"id":"detail","title":"会议详情","html":"<section><h2>设计评审</h2><a href='#home'>返回</a></section>"}]}
-紧凑 JSON UTF-8 ≤80 KiB。summary 非空≤2000字；css 字符串可为空；screens 1–16 项，每项仅 id、title、html。
+紧凑 JSON UTF-8 ≤80 KiB（包括中文、转义和所有屏幕）。目标 64 KiB 以内，复用公共样式，使用简短类名，预留 HTML 属性规范化与转义空间，不省略指定页面。summary 非空≤2000字；css 字符串可为空；screens 1–16 项，每项仅 id、title、html。
 id 唯一，匹配 [a-z][a-z0-9_-]{0,31}；title 非空≤100字；html 非空片段，按序闭合，深度≤40，每屏≤2048个标签。
 只能用以下标签：""" + ' '.join(sorted(_TAGS)) + """
 属性仅 class（英文类名）、title、aria-label、aria-hidden=true/false、style（同下文声明规则），
@@ -151,9 +154,10 @@ def _stylesheet(css):
 
 
 class _Fragment(HTMLParser):
-    def __init__(self, pages, render):
+    def __init__(self, pages, render, map_class=None):
         super().__init__(convert_charrefs=False)
         self.pages, self.render = pages, render
+        self.map_class = map_class
         self.stack, self.parts, self.count = [], [], 0
 
     def handle_starttag(self, tag, attrs):
@@ -170,7 +174,8 @@ class _Fragment(HTMLParser):
             if key == 'class':
                 _require(0 < len(value.split()) <= 64 and all(
                     re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,79}', part) for part in value.split()))
-                value = ' '.join(value.split())
+                names = value.split()
+                value = ' '.join(map(self.map_class, names) if self.map_class else names)
             elif key == 'href' and tag == 'a':
                 _require(value.startswith('#') and value[1:] in self.pages)
                 if self.render:
@@ -233,8 +238,17 @@ class _Fragment(HTMLParser):
         return ''.join(self.parts)
 
 
+class DesignSizeError(ValueError):
+    """Separate a size failure from content rejected by the allowlists."""
+
+
+def _bytes(obj):
+    return len(json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode())
+
+
 def _size(obj):
-    _require(len(json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode()) <= _LIMIT)
+    if _bytes(obj) > _LIMIT:
+        raise DesignSizeError('原型超过 80 KiB')
 
 
 def validate_design(obj: dict) -> dict:
@@ -255,10 +269,57 @@ def validate_design(obj: dict) -> dict:
     _size(obj)
     _stylesheet(css)
     for screen in clean:
-        screen['html'] = _text(_Fragment(pages, False).parse(screen['html']), _LIMIT)
+        fragment = _Fragment(pages, False).parse(screen['html'])
+        if len(fragment) > _LIMIT:
+            raise DesignSizeError('原型超过 80 KiB')
+        screen['html'] = _text(fragment, _LIMIT)
     result = dict(summary=summary, css=css, screens=clean)
     _size(result)
     return result
+
+
+_CLASS_TOKEN = re.compile(r'\.([a-zA-Z_][a-zA-Z0-9_-]*)')
+
+
+def _rename_classes(doc, transform):
+    # Only run on the checked CSS subset: braces in strings, comments, escapes
+    # and attribute selectors are disallowed. Never patch declaration values,
+    # prose, page IDs, link destinations or non-class HTML attributes.
+    parts = re.split('([{}])', doc['css'])
+    for i in range(1, len(parts), 2):
+        if parts[i] == '{' and not parts[i - 1].lstrip().startswith('@media'):
+            parts[i - 1] = _CLASS_TOKEN.sub(lambda m: '.' + transform(m[1]), parts[i - 1])
+    pages = {s['id'] for s in doc['screens']}
+    screens = [dict(s, html=_Fragment(pages, False, transform).parse(s['html'])) for s in doc['screens']]
+    return dict(doc, css=''.join(parts), screens=screens)
+
+
+def prepare_generated_design(obj):
+    """Compact only a bounded, newly generated draft. Never migrate a saved approval."""
+    try:
+        return validate_design(obj)
+    except DesignSizeError:
+        # Shape and per-field bounds were already checked. Do not attempt to
+        # recover arbitrary oversized input or suppress any content violation.
+        if _bytes(obj) > 96 * 1024:
+            raise
+    _stylesheet(obj['css'])
+    counts = Counter()
+
+    def observe(name):
+        counts[name] += 1
+        return name
+
+    # Parse every fragment through the original allowlist before rewriting.
+    # One bijection includes unused CSS classes, avoiding accidental matches.
+    normalized = _rename_classes(obj, observe)
+    if _bytes(normalized) > 96 * 1024 or not counts:
+        raise DesignSizeError('原型超过 80 KiB')
+    aliases = (''.join(parts) for length in (1, 2, 3)
+               for parts in product(string.ascii_letters, repeat=length))
+    names = {name: next(aliases) for name, _ in counts.most_common()}
+    # Recheck both byte budgets, markup and CSS. Publish/render validate again.
+    return validate_design(_rename_classes(normalized, names.__getitem__))
 
 
 _BASE = """

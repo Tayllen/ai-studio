@@ -11,6 +11,10 @@ class InvalidPrototype(ValueError):
     pass
 
 
+class PrototypeTooLarge(InvalidPrototype):
+    pass
+
+
 def _unique(items):
     if len(dict(items)) != len(items):
         raise InvalidPrototype('设计 JSON 有重复键')
@@ -18,7 +22,7 @@ def _unique(items):
 
 
 def generate(store, job, *, router=None):
-    from core.v4.design_document import DESIGN_FORMAT
+    from core.v4.design_document import DESIGN_FORMAT, DesignSizeError, prepare_generated_design
     ident = job['id']
     if store.get(ident)['status'] == 'cancel_requested':
         store.finish(ident, False)
@@ -50,7 +54,9 @@ summary 简述设计依据、覆盖的页面、组件与交互、未覆盖范围
         if text.startswith(('```json\n', '```\n')) and text.endswith('```'):
             text = text.split('\n', 1)[1][:-3]
         doc = json.loads(text, object_pairs_hook=_unique)
-        designs.publish(store, ident, request, doc)
+        designs.publish(store, ident, request, prepare_generated_design(doc))
+    except DesignSizeError as exc:
+        raise PrototypeTooLarge() from exc
     except designs.ReviewConflict:
         raise
     except (ValueError, TypeError, RecursionError, KeyError) as exc:

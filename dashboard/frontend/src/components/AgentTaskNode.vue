@@ -1,17 +1,18 @@
 <script setup lang="ts">
 import { Handle, Position } from '@vue-flow/core'
 import { Bot, CheckCircle2, CircleAlert, Clock } from 'lucide-vue-next'
-import { stateColor, stateNames } from '../utils/workflow'
+import { stateColor, stateNames, type Task } from '../utils/workflow'
 
 defineProps<{
-  data: any
+  data: Task & { roleName: string }
 }>()
 </script>
 
 <template>
 
   <div
-    class="task-node"
+    class="task-node" data-testid="task-node" :data-task-id="data.id"
+    :data-role="data.role" :data-status="data.status" :data-source="data.source"
     :style="{
       borderColor: stateColor(data.status)
     }"
@@ -44,9 +45,9 @@ defineProps<{
 
     </div>
 
-    <div class="node-title">
+    <button type="button" class="node-title" :title="data.title" :aria-label="`查看任务 ${data.id} · ${data.title}`" @keydown.stop>
       {{ data.title }}
-    </div>
+    </button>
 
     <div class="node-footer">
 
@@ -56,9 +57,11 @@ defineProps<{
         ● {{ stateNames[data.status] || data.status }}
       </span>
 
-      <small>
+      <small v-if="data.source === 'plan'">计划任务 · {{ data.id }}</small>
+      <small v-else>
         <span v-if="data.elapsed_ms != null">{{ (data.elapsed_ms / 1000).toFixed(1) }} s · </span>
-        尝试 {{ data.attempts }} 次
+        <span v-if="data.attempts != null">尝试 {{ data.attempts }} 次</span>
+        <span v-else>{{ data.id }}</span>
       </small>
 
     </div>
@@ -75,8 +78,10 @@ defineProps<{
 <style scoped>
 
 .task-node {
-  width:260px;
-  min-height:130px;
+  width:290px;
+  height:148px;
+  display:flex;
+  flex-direction:column;
   background:#111a27;
   border:1px solid;
   border-radius:12px;
@@ -95,16 +100,34 @@ defineProps<{
 
 .node-header strong {
   flex:1;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
 }
 
 .node-title {
-  margin:15px 0;
+  display:-webkit-box;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:2;
+  overflow:hidden;
+  text-align:left;
+  font:inherit;
+  padding:0;
+  cursor:pointer;
+  border:0;
+  background:transparent;
+  color:inherit;
+  margin:13px 0;
   line-height:1.5;
   font-size:14px;
   overflow-wrap:anywhere;
 }
 
+.node-title:focus-visible { outline:2px solid #8cb4ff; }
 .node-footer {
+  margin-top:auto;
+  gap:10px;
+  white-space:nowrap;
   display:flex;
   justify-content:space-between;
   align-items:center;
@@ -112,7 +135,9 @@ defineProps<{
 }
 
 .node-footer small {
-  color:#8090a7;
+  color:#a4b6ce;
+  overflow:hidden;
+  text-overflow:ellipsis;
 }
 
 </style>

@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
 
 from dashboard.backend.services.job_store import JobStore
+from dashboard.backend.services.plan_summary import read_plan_summary
 
 
 router = APIRouter(prefix="/api/jobs")
@@ -74,6 +75,19 @@ def get_job(job_id: str):
         )
 
     return job
+
+
+@router.get("/{job_id}/plan-summary")
+def plan_summary(job_id: str):
+    try:
+        summary = read_plan_summary(store, job_id)
+    except (ValueError, RecursionError, OverflowError):
+        raise HTTPException(409, "任务方案记录不一致") from None
+    except (sqlite3.Error, OSError):
+        raise HTTPException(503, "任务方案暂不可用") from None
+    if summary is None:
+        raise HTTPException(404, "任务方案不存在")
+    return summary
 
 
 @router.post("/{job_id}/approve", dependencies=[Depends(require_control)])

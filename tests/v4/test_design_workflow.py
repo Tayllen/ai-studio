@@ -105,6 +105,30 @@ class DesignWorkflow(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.worker.adapter.initialize_project(job)
 
+    def test_large_draft_still_requires_preview_and_approval(self):
+        self.router.invoke.return_value = json.dumps(dict(DOC, screens=[
+            {'id': 'main', 'title': '示例', 'html': '<div class="long-component-name">x</div>' * 500 + '中'*21000}
+        ]), ensure_ascii=False)
+        version = self.generate()
+        self.router.invoke.assert_called_once()
+        with self.assertRaises(designs.ReviewConflict):
+            self.act(version)
+        self.assertEqual(self.see()['html'].count('中'), 21000)
+        self.assertEqual(self.act(version)['status'], 'approved')
+        self.execution.assert_not_called()
+
+    def test_size_error_never_persists_an_invalid_version(self):
+        self.router.invoke.return_value = json.dumps(dict(DOC, screens=[
+            {'id': 'main', 'title': 'demo', 'html': 'private-draft' + '中'*28000}
+        ]), ensure_ascii=False)
+        self.worker.process_job(self.store.claim_next())
+        self.assertEqual(self.job()['status'], 'failed')
+        self.assertIn('80 KiB', self.job()['error'])
+        self.assertNotIn('private-draft', self.job()['error'])
+        self.assertEqual(designs.index(self.store)[0]['versions'], [])
+        self.router.invoke.assert_called_once()
+        self.execution.assert_not_called()
+
     def test_design_does_not_hold_the_worker_or_skip_other_jobs(self):
         self.generate()
         other = self.store.submit('cli', 'backend only')['id']

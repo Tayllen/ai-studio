@@ -65,6 +65,7 @@ export function reply(files, key, { url, method, headers, body }) {
   if (target !== origin || url.includes(key) || body?.includes(key)) return null
   const auth = headers['x-ai-studio-key']
   if (method === 'GET' && auth === undefined) {
+    if (url === origin + '/api/jobs?monitor=true') return { json: {jobs:[]} }
     if (url === origin + qualityURL) return { json: qualityDetail }
     if (search) return null
     if (files.has(pathname)) return files.get(pathname)
