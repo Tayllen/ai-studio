@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from agents.manager import planning
 from core.v4 import model_limiter, system_config
+from dashboard.backend.services.agents import ROLES
 from dashboard.backend.services.job_store import JobStore
 from dashboard.backend.worker import development, main
 from providers import planning_process
@@ -52,7 +53,7 @@ class ManagerPlanningTest(unittest.TestCase):
             (self.tmp / part).write_text('{}')
         models = self.tmp / 'config/models_v3.json'
         models.write_text(json.dumps({k: dict(provider='codex', model='gpt-6.3-astra')
-                                      for k in ('manager', 'tester')}))
+                                      for k in ROLES}))
         self.enterContext(patch('providers.model_router.ROOT', self.tmp))
         self.enterContext(patch.object(model_limiter, 'MODEL_CONFIG', models))
         self.pool = model_limiter.ModelPool(system_config.DEFAULTS)
@@ -116,14 +117,31 @@ class ManagerPlanningTest(unittest.TestCase):
         self.assertEqual(self.pool.snapshot()['codex']['rate_events'], 0)
         self.assertIsNone(self.store.claim_next())
 
-    def test_nonplanning_call_and_cli_keep_original_timeout(self):
-        activity = PlanningActivity(self.store.db_path, self.job, 1800)
+    def test_codex_agents_and_cli_use_30_minutes_without_inheriting_planning_override(self):
+        activity = PlanningActivity(self.store.db_path, self.job, 2400)
+        router = model_limiter.LimitedModelRouter()
         with patch('providers.codex_provider.subprocess.run', return_value=Mock(
                 returncode=0, stdout=lines(ANSWER, FINISH), stderr='')) as run:
             with manager_planning(activity):
-                ModelRouter().invoke('tester', 'no network')
-            ModelRouter().invoke('manager', 'no network')
-        self.assertEqual([c.kwargs['timeout'] for c in run.call_args_list], [600, 600])
+                for role in ROLES:
+                    if role != 'manager':
+                        router.invoke(role, 'no network')
+            router.invoke('manager', 'CLI planning')
+        self.assertEqual([c.kwargs['timeout'] for c in run.call_args_list], [1800] * len(ROLES))
+        self.assertEqual(self.pool.snapshot()['codex']['active'], 0)
+
+    def test_openrouter_agents_use_30_minutes_without_sdk_retries(self):
+        model_limiter.MODEL_CONFIG.write_text(json.dumps({
+            role: dict(provider='openrouter', model='openrouter/free') for role in ROLES
+        }))
+        router = model_limiter.LimitedModelRouter()
+        with patch.dict(os.environ, OPENROUTER_API_KEY='test'), patch('core.llm.ChatOpenAI') as sdk:
+            sdk.return_value.invoke.return_value.content = 'ok'
+            for role in ROLES:
+                self.assertEqual(router.invoke(role, 'no network'), 'ok')
+        self.assertEqual([c.kwargs['timeout'] for c in sdk.call_args_list], [1800] * len(ROLES))
+        self.assertTrue(all(c.kwargs['max_retries'] == 0 for c in sdk.call_args_list))
+        self.assertEqual(sdk.return_value.invoke.call_count, len(ROLES))
 
     def test_real_pipes_real_manager_saves_only_after_completed_turn(self):
         events = lines(START, ANSWER, FINISH)

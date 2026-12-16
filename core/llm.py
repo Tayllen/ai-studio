@@ -3,6 +3,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 
+from core.v4.system_config import MODEL_CALL_TIMEOUT_SECONDS
+
 ROOT = Path(__file__).resolve().parent.parent
 
 load_dotenv(ROOT / ".env")
@@ -30,7 +32,7 @@ def get_model(model_name=None, temperature=0.2):
         api_key=api_key,
         base_url="https://openrouter.ai/api/v1",
         temperature=temperature,
-        timeout=120,
+        timeout=MODEL_CALL_TIMEOUT_SECONDS,
         max_retries=0,
         extra_body={
             "provider": {

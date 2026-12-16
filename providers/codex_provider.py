@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from core.v4.system_config import MODEL_CALL_TIMEOUT_SECONDS
 from providers.failures import ProviderFailure, codex_failure, from_exception
 
 
@@ -53,7 +54,7 @@ class CodexProvider:
                 if self.planning is None:
                     result = subprocess.run(
                         command, input=prompt, cwd=cwd, env=env, text=True,
-                        capture_output=True, timeout=600,
+                        capture_output=True, timeout=MODEL_CALL_TIMEOUT_SECONDS,
                     )
                 else:
                     result = self._run_planning(command, prompt, cwd, env)

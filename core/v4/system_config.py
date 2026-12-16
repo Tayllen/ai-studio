@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 CONFIG_PATH = ROOT / "config/system_v4.json"
 
+# Per model request, independent of sandbox and build timeouts.
+MODEL_CALL_TIMEOUT_SECONDS = 30 * 60
+
 
 DEFAULTS = {
     "MAX_WORKERS": 6,
@@ -27,7 +30,7 @@ DEFAULTS = {
     "MAX_TASK_CPU": 8,
     "MAX_TASK_MEMORY_MB": 8192,
 
-    "CODEX_PLANNING_TIMEOUT": 1800,
+    "CODEX_PLANNING_TIMEOUT": MODEL_CALL_TIMEOUT_SECONDS,
     "DEFAULT_TIMEOUT": 600,
     "HEAVY_TASK_TIMEOUT": 1200,
 
