@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Rocket, Plus, ClipboardList } from 'lucide-vue-next'
 import { api } from '../services/api'
+import { rememberSubmitted } from '../services/monitorProjects'
 
 const emit = defineEmits<{ 'open-design': [jobId: string] }>()
 
@@ -205,8 +206,10 @@ async function submit() {
       requirement: requirement.value
     })
 
-    if (!job || stopped) return
-    jobs.value.unshift(job)
+    if (!job) return
+    rememberSubmitted(job)
+    if (stopped) return
+    jobs.value = [job, ...jobs.value.filter(row => row.id !== job.id)]
 
     title.value = ''
     requirement.value = ''

@@ -33,6 +33,7 @@ const imports = {
     ElMessageBox: { confirm: async message => { confirmations.push(message); return true }, prompt: async () => ({ value: 'fixture' }) }
   },
   'lucide-vue-next': {},
+  '../services/monitorProjects': { rememberSubmitted() {} },
   '../services/api': { api: async url => url.endsWith('/workflow') ? { workflow: data } : { ...currentJob } }
 }
 async function request(url, options) {

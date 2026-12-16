@@ -2,8 +2,7 @@
 import {
   ref,
   shallowRef,
-  onMounted,
-  onUnmounted,
+  watch,
   nextTick
 } from 'vue'
 
@@ -31,14 +30,15 @@ import {
 } from '../utils/workflow'
 
 import { api } from '../services/api'
+import { useMonitorProjects } from '../services/monitorProjects'
+import JobStage from '../components/JobStage.vue'
 
 import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
 import '@vue-flow/controls/dist/style.css'
 import '@vue-flow/minimap/dist/style.css'
 
-const projects = ref<any[]>([])
-const selected = ref('')
+const { projects, selected, project, monitorError } = useMonitorProjects()
 const tasks = ref<any[]>([])
 const lifecycle = ref<any>(null)
 const selectedTask = ref<any>(null)
@@ -51,8 +51,6 @@ const { fitView } = useVueFlow({
   id: 'project-workflow'
 })
 
-let timer: ReturnType<typeof setTimeout>
-let stopped = false
 let lastProject = ''
 let topology = ''
 
@@ -88,19 +86,7 @@ function reportStatus(report: any) {
   return report.status || '未知'
 }
 
-async function loadProject() {
-
-  const id = selected.value
-
-  if (!id) {
-
-    nodes.value = []
-    edges.value = []
-    tasks.value = []
-    lifecycle.value = null
-    return
-  }
-
+async function loadProject(id: string, current: () => boolean) {
   try {
 
     const [detail, life] = await Promise.all([
@@ -108,7 +94,7 @@ async function loadProject() {
       api('/api/projects/' + encodeURIComponent(id) + '/lifecycle')
     ])
 
-    if (selected.value !== id || stopped) return
+    if (!current()) return
 
     const timings = new Map<string, any>((life.workflow?.nodes || []).map((n: any) => [n.id, n]))
     tasks.value = detail.tasks.map((t: any) => ({ ...t, ...timings.get(t.id) }))
@@ -161,7 +147,7 @@ async function loadProject() {
 
       await nextTick()
 
-      requestAnimationFrame(resetView)
+      requestAnimationFrame(() => { if (current()) resetView() })
     }
 
     updated.value = new Date().toLocaleTimeString()
@@ -169,59 +155,33 @@ async function loadProject() {
 
   } catch {
 
-    error.value = '工作流数据暂时无法读取。'
+    if (current()) error.value = '工作流数据暂时无法读取。'
   }
 }
 
-async function refresh() {
-
-  try {
-
-    const data = await api('/api/projects')
-
-    projects.value = data.projects
-
-    if (
-      !projects.value.some(
-        p => p.id === selected.value
-      )
-    ) {
-      selected.value = projects.value[0]?.id || ''
-    }
-
-    await loadProject()
-
-  } catch {
-
-    error.value = '项目列表更新失败。'
-
-  } finally {
-
-    if (!stopped) {
-      timer = setTimeout(refresh, 5000)
-    }
-  }
-}
-
-function changeProject() {
-
+// A planning job has no project endpoint. Watch readiness as well as the ID:
+// the directory can appear without the selection ever changing.
+watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => {
   selectedTask.value = null
   lifecycle.value = null
   nodes.value = []
   edges.value = []
   tasks.value = []
   lastProject = ''
+  updated.value = ''
+  error.value = ''
+  if (!id) return
 
-  loadProject()
-}
-
-onMounted(refresh)
-
-onUnmounted(() => {
-
-  stopped = true
-  clearTimeout(timer)
-})
+  let disposed = false
+  let timer: ReturnType<typeof setTimeout>
+  const current = () => !disposed && selected.value === id && !!project.value?.ready
+  const poll = async () => {
+    await loadProject(id, current)
+    if (current()) timer = setTimeout(poll, 5000)
+  }
+  onCleanup(() => { disposed = true; clearTimeout(timer) })
+  void poll()
+}, { immediate: true })
 </script>
 
 <template>
@@ -235,19 +195,20 @@ onUnmounted(() => {
         <p>真实任务依赖 · 实时状态 · 开发生命周期</p>
       </div>
 
-      <el-button @click="resetView">
+      <el-button v-if="project?.ready" @click="resetView">
         适应画布
       </el-button>
 
     </div>
 
+    <p v-if="monitorError" class="red">{{ monitorError }}</p>
     <p v-if="error" class="red">{{ error }}</p>
 
     <section class="card section">
 
       <el-select
         v-model="selected"
-        @change="changeProject"
+        filterable
         placeholder="选择项目"
         style="width:100%"
       >
@@ -255,11 +216,13 @@ onUnmounted(() => {
         <el-option
           v-for="p in projects"
           :key="p.id"
-          :label="p.id"
+          :label="p.label"
           :value="p.id"
         />
 
       </el-select>
+
+      <JobStage v-if="project?.job" :job="project.job" :ready="project.ready" show-steps />
 
       <div v-if="lifecycle?.workflow" class="workflow-overview">
         <el-tag>{{ currentStage(lifecycle.workflow) }}</el-tag>
@@ -273,7 +236,7 @@ onUnmounted(() => {
         </details>
       </div>
 
-      <div class="legend">
+      <div v-if="project?.ready" class="legend">
 
         <span style="color:#35d6ac">● 已完成</span>
         <span style="color:#5797ff">● 执行中</span>
@@ -287,7 +250,7 @@ onUnmounted(() => {
 
     </section>
 
-    <section class="flow-container section">
+    <section v-if="project?.ready" class="flow-container section">
 
       <VueFlow
         id="project-workflow"

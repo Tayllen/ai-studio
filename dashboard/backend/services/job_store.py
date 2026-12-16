@@ -185,6 +185,24 @@ class JobStore:
 
             return [dict(row) for row in rows]
 
+    def list_for_monitor(self):
+        """Recent history plus every unfinished job, in one consistent snapshot."""
+        with self.connect() as conn:
+            rows = conn.execute("""
+                SELECT id, title, status, project_id, created_at, updated_at,
+                       plan IS NOT NULL AS has_plan,
+                       CASE WHEN status = 'failed' AND instr(error, '模型请求超时') > 0
+                            THEN 'timeout' END AS failure_kind
+                FROM jobs
+                WHERE status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+                   OR rowid IN (
+                       SELECT rowid FROM jobs
+                       ORDER BY created_at DESC, rowid DESC LIMIT 200
+                   )
+                ORDER BY created_at DESC, rowid DESC
+            """)
+            return [dict(row, has_plan=bool(row['has_plan'])) for row in rows]
+
     def claim_next(self):
 
         with self.connect() as conn:

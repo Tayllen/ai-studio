@@ -32,10 +32,10 @@ class JobRequest(BaseModel):
 
 
 @router.get("")
-def list_jobs():
+def list_jobs(monitor: bool = False):
 
     return {
-        "jobs": store.list()
+        "jobs": store.list_for_monitor() if monitor else store.list()
     }
 
 

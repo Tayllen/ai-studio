@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "test:browser:check": "node --test tests/browser/fixtures.test.mjs",
     "test:browser": "node --test tests/browser/dashboard.test.mjs",
+    "test:monitor": "node --test tests/browser/monitor.test.mjs",
     "test:design": "node --test --test-concurrency=1 tests/browser/design-state.test.mjs tests/browser/designs.test.mjs tests/browser/design-contract.test.mjs"
   },
   "dependencies": {

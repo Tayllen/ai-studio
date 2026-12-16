@@ -15,6 +15,12 @@ Learn more about the recommended Project Setup and IDE Support in the [Vue Docs 
 
 WSL/Linux 启动失败时，先对本地缓存内对应的 `chrome-headless-shell` 执行 `ldd`。Ubuntu 22.04 的 `libnspr4.so`、`libnss3.so`、`libnssutil3.so`、`libsmime3.so` 由 `libnspr4`、`libnss3` 提供。仅对测试命令设置已获准解压的独立运行库路径；不要关闭浏览器沙箱或修改全局系统环境。
 
+## 规划期任务监控
+
+- `pnpm run test:monitor`：使用两个浏览器标签页及虚构数据，验证新建项目后立即可选、跨页同步、保留选项、规划和超时、设计审批、任务图衔接、切换隔离、历史项目、列表异常恢复与手机布局。依赖和沙箱要求同上；截图位于 `test-results/monitor-*/`。
+- 仅「Agent 中心」和「工作流」将 `GET /api/jobs?monitor=true` 的摘要与 `/api/projects` 按编号合并，默认作业列表、全局总览和交付统计不变。新任务在提交成功时写入当前标签的内存摘要；其他同源标签通过不含业务数据的刷新通知更新，不支持该能力时由轮询补齐。任务摘要与工作区分开刷新，选中项在两个视图间沿用。
+- 监控摘要包含最近 200 条及未结束的作业，保留已生成的历史工作区项目。尚未关联工作区时只展示实际阶段，不请求项目详情、不生成虚拟节点或预估百分比。失败提示仅基于是否已保存方案及受限错误类别，不返回原始报错。这里显示的是任务状态，不代表模型额度或账单。
+
 ## 设计中心联测与截图环境
 
 - `pnpm run test:design` 依次执行设计状态、模拟接口浏览器交互、Vue → FastAPI → SQLite 联测。联测通过私有管道调用 ASGI，使用临时库、一次性测试密钥和虚构书店数据；不绑定端口、不读取正式作业或调用真实模型。默认使用 `dashboard/.venv/bin/python`，可用 `DASHBOARD_PYTHON` 指向已安装 Dashboard 依赖的解释器绝对路径。
