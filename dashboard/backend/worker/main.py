@@ -150,7 +150,7 @@ class Worker:
             self.store.finish(
                 job_id,
                 success=False,
-                error=("原型超过 80 KiB 限制，未放行开发。请手动重试设计生成。"
+                error=("原型超出容量限制（存储 80 KiB，另有页面、共享样式和预览上限）。未保存新版本，未放行开发；请先检查稿件大小，避免重复调用。"
                        if isinstance(error, design.PrototypeTooLarge) else
                        "原型格式或安全校验失败，未放行开发。请手动重试设计生成。"
                        if isinstance(error, design.InvalidPrototype) else

@@ -48,6 +48,9 @@ test('Design review in sandboxed Chromium with no network fallback', { timeout: 
     const response = reply(req)
     if (!response) { errors.push('blocked unexpected ' + req.method); return route.abort('blockedbyclient') }
     if (req.url === origin + routeBase + 'preview') {
+      if (response.json?.version === 2) {
+        response.json.storage = { compressed: true, stored_bytes: 36864, expanded_bytes: 110592 }
+      }
       if (mismatch) response.json.sha256 = 'unexpected'
       if (delay) {
         const held = delay; delay = null; held.signal(); await held.wait
@@ -119,6 +122,9 @@ test('Design review in sandboxed Chromium with no network fallback', { timeout: 
     mismatch = true; await authorize('授权预览'); await page.getByText(/预览与所选版本或页面不匹配/).waitFor()
     assert.equal(await page.locator('iframe').count(), 0)
     mismatch = false; await authorize('授权预览'); await main.waitFor()
+    const capacity = page.getByLabel('原型容量')
+    await capacity.getByText('无损压缩 · 展开 108.0 KiB', { exact:true }).waitFor()
+    await capacity.getByText('存储 36.0 / 80 KiB', { exact:true }).waitFor()
     assert.equal(await main.getAttribute('sandbox'), ''); assert.equal(await main.getAttribute('referrerpolicy'), 'no-referrer')
     assert.equal(await main.evaluate(el => el.contentDocument), null)
     await frame.locator('label[for="show-detail"]').click(); await frame.locator('#detail').waitFor()
@@ -159,6 +165,7 @@ test('Design review in sandboxed Chromium with no network fallback', { timeout: 
   })
   await t.test('history is read-only and switching jobs rejects late previews', async () => {
     await combo(page, '主版本').selectOption('1'); await authorize('授权预览')
+    assert.equal(await page.getByLabel('原型容量').count(), 0)
     await page.locator('iframe[title="主版本 V1 原型"]').waitFor(); await page.getByText(/历史版本只读/).waitFor()
     assert.equal(await button(page, '确认并开始开发').count(), 0); assert.equal(await page.locator('textarea').count(), 0)
     await combo(page, '主版本').selectOption('2')

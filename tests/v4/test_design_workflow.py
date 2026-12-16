@@ -117,6 +117,46 @@ class DesignWorkflow(unittest.TestCase):
         self.assertEqual(self.act(version)['status'], 'approved')
         self.execution.assert_not_called()
 
+    def test_packed_design_revisions_approval_and_development(self):
+        from tests.v4.test_design_storage import multipage
+        doc = multipage()
+        self.router.invoke.return_value = json.dumps(doc, ensure_ascii=False)
+        first = self.generate()
+        with self.assertRaises(designs.ReviewConflict):
+            self.act(first)
+        preview = self.see()
+        self.assertEqual(len(preview['screens']), 16)
+        self.assertGreater(preview['storage']['expanded_bytes'], 96 * 1024)
+        self.assertLess(preview['storage']['stored_bytes'], 80 * 1024)
+        self.assertNotIn('zlib-json-v1', preview['html'])
+        self.assertNotIn('演示', json.dumps(designs.index(self.store), ensure_ascii=False))
+        self.act(first, feedback='new revision')
+        self.router.invoke.return_value = json.dumps(dict(doc, summary='new'), ensure_ascii=False)
+        second = self.generate()
+        self.assertEqual(self.router.invoke.call_count, 2)
+        prompt = self.router.invoke.call_args.args[1]
+        self.assertIn('第 15 屏', prompt)
+        self.assertNotIn('zlib-json-v1', prompt)
+        self.assertEqual(self.see(1)['html'], preview['html'])
+        with self.assertRaises(designs.ReviewConflict):
+            self.act(second)
+        self.see(2)
+        with self.assertRaises(designs.ReviewConflict):
+            self.act(first)
+        self.assertEqual(self.act(second)['status'], 'approved')
+        self.worker.process_job(self.store.claim_next())
+        self.execution.assert_called_once()
+        job, directory = self.execution.call_args.args
+        approved = directory / APPROVED_FILE
+        self.assertLess(approved.stat().st_size, 100 * 1024)
+        self.assertEqual(load_approved(directory, job['plan'])['screens'], doc['screens'])
+        context = ContextManager(directory, TaskStore(directory)).build(PLAN['tasks'][0], job['plan'], 'req')
+        self.assertIn('第 15 屏', context)
+        self.assertNotIn('zlib-json-v1', context)
+        approved.write_text('{}')
+        with self.assertRaises(ValueError):
+            load_approved(directory, job['plan'])
+
     def test_size_error_never_persists_an_invalid_version(self):
         self.router.invoke.return_value = json.dumps(dict(DOC, screens=[
             {'id': 'main', 'title': 'demo', 'html': 'private-draft' + '中'*28000}

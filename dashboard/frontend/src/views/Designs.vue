@@ -62,7 +62,7 @@ const statusHint = computed(() => {
   if (!current) return ''
   if (current.status === 'design_queued') return '原型已进入生成队列，完成后可在这里预览。'
   if (current.status === 'designing') return '正在生成原型，完成后将自动更新版本列表。'
-  if (failed.value) return '任务未完成，请前往「开发任务」，在原任务上重试。'
+  if (failed.value) return '任务未完成，请先到「开发任务」查看失败原因。在原任务上重试设计会再次调用模型。'
   if (current.approved_version != null) return `已确认 V${current.approved_version}，所有设计版本只读。`
   if (!current.versions.length) return '当前任务暂无可预览的版本。'
   if (!latest.value) return '历史版本只读。请选择最新版本并加载预览后再提交改稿或审批。'
@@ -346,6 +346,11 @@ onBeforeUnmount(() => {
                   </div>
                   <DesignFrame :key="frameKey[panel.side]" :html="panel.preview.html" :width="width" :fit="fit"
                     :title="`${panel.name} V${panel.preview.version} 原型`" />
+                  <div v-if="panel.preview.storage" class="storage" aria-label="原型容量">
+                    <strong>{{ panel.preview.screens.length }} 屏</strong>
+                    <span v-if="panel.preview.storage.compressed">无损压缩 · 展开 {{ (panel.preview.storage.expanded_bytes / 1024).toFixed(1) }} KiB</span>
+                    <span>存储 {{ (panel.preview.storage.stored_bytes / 1024).toFixed(1) }} / 80 KiB</span>
+                  </div>
                   <p v-if="panel.preview.summary" class="summary">{{ panel.preview.summary }}</p>
                   <p v-if="panel.preview.feedback" class="summary"><span>上次改稿意见：</span>{{ panel.preview.feedback }}</p>
                 </template>
@@ -450,6 +455,8 @@ select:disabled { color: #8a9ab1; cursor: not-allowed; }
 article { min-width: 0; }
 .pane-head { min-height: 46px; padding: 10px 0; }
 .pane-head strong { color: var(--blue); }
+.storage { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; color: var(--quiet); font-size: 12px; font-variant-numeric: tabular-nums; }
+.storage strong { color: #58e4c0; }
 .pages { margin-bottom: 12px; gap: 6px; }
 .pages > span { color: var(--quiet); margin-right: 4px; }
 .pages button { min-height: 30px; padding: 4px 10px; font-size: 12px; border-radius: 6px; }

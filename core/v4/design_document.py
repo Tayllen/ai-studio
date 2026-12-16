@@ -1,14 +1,21 @@
 """Static, offline design documents. Only emit markup rebuilt from the allowlists."""
+import base64
 import json
 import re
 import string
+import zlib
 from collections import Counter
 from itertools import product
 from html import escape, unescape
 from html.parser import HTMLParser
 
+from core.v4.design_review import encode
+
 
 _LIMIT = 80 * 1024
+_SHARED_STYLE = 48 * 1024
+_EXPANDED = _LIMIT + _SHARED_STYLE
+_CODEC = 'zlib-json-v1'
 _ID = re.compile(r'[a-z][a-z0-9_-]{0,31}')
 _VOID = {'br', 'hr', 'wbr'}
 _TAGS = _VOID | set("""
@@ -54,6 +61,7 @@ _TOKEN = re.compile(r'''([a-zA-Z0-9_-]+)\(|[a-zA-Z0-9_-]+|"[^"\r\n]*"|'[^'\r\n]*
 DESIGN_FORMAT = """只输出一个 JSON 对象，不能有 Markdown 或其他字段。例如：
 {"summary":"移动端日程","css":":root{--brand:#2563eb}.card{display:grid;gap:12px;padding:24px;background:linear-gradient(135deg,#eff6ff,#fff)}a{color:var(--brand)}@media (max-width:640px){.card{padding:12px}}","screens":[{"id":"home","title":"日程","html":"<main class='card'><h1>今天</h1><a href='#detail'>查看会议 →</a></main>"},{"id":"detail","title":"会议详情","html":"<section><h2>设计评审</h2><a href='#home'>返回</a></section>"}]}
 紧凑 JSON UTF-8 ≤80 KiB（包括中文、转义和所有屏幕）。目标 64 KiB 以内，复用公共样式，使用简短类名，预留 HTML 属性规范化与转义空间，不省略指定页面。summary 非空≤2000字；css 字符串可为空；screens 1–16 项，每项仅 id、title、html。
+只输出明文。先覆盖要求的代表屏，优先用屏内状态呈现分支，不任意扩屏。避免重复装饰和大段内联样式，不用 pointer-events。
 id 唯一，匹配 [a-z][a-z0-9_-]{0,31}；title 非空≤100字；html 非空片段，按序闭合，深度≤40，每屏≤2048个标签。
 只能用以下标签：""" + ' '.join(sorted(_TAGS)) + """
 属性仅 class（英文类名）、title、aria-label、aria-hidden=true/false、style（同下文声明规则），
@@ -251,7 +259,17 @@ def _size(obj):
         raise DesignSizeError('原型超过 80 KiB')
 
 
-def validate_design(obj: dict) -> dict:
+def _budget(obj, layered):
+    if not layered:
+        return _size(obj)
+    # Extra space is only for a shared stylesheet, never arbitrary page content.
+    if (len(obj['screens']) < 2 or len(obj['css'].encode()) > _SHARED_STYLE
+            or _bytes(obj) > _EXPANDED):
+        raise DesignSizeError('多屏原型超出分区预算')
+    _size(dict(obj, css=''))
+
+
+def _validate_plain(obj: dict, *, layered=False) -> dict:
     _require(type(obj) is dict and obj.keys() == {'summary', 'css', 'screens'})
     summary = _text(obj['summary'], 2000)
     css = _text(obj['css'], _LIMIT, empty=True)
@@ -266,7 +284,7 @@ def validate_design(obj: dict) -> dict:
         pages.add(key)
         clean.append(dict(id=key, title=_text(screen['title'], 100),
                           html=_text(screen['html'], _LIMIT)))
-    _size(obj)
+    _budget(obj, layered)
     _stylesheet(css)
     for screen in clean:
         fragment = _Fragment(pages, False).parse(screen['html'])
@@ -274,8 +292,37 @@ def validate_design(obj: dict) -> dict:
             raise DesignSizeError('原型超过 80 KiB')
         screen['html'] = _text(fragment, _LIMIT)
     result = dict(summary=summary, css=css, screens=clean)
-    _size(result)
+    _budget(result, layered)
     return result
+
+
+def expand_design(obj: dict) -> dict:
+    """Read one storage record. Never recursively expand, trust or execute its contents."""
+    if not isinstance(obj, dict) or 'codec' not in obj:
+        return _validate_plain(obj)
+    _require(obj.keys() == {'codec', 'data'} and obj['codec'] == _CODEC
+             and type(obj['data']) is str and len(obj['data']) <= _LIMIT)
+    _size(obj)
+    try:
+        data = base64.b64decode(obj['data'], validate=True)
+        _require(base64.b64encode(data).decode('ascii') == obj['data'])
+        stream = zlib.decompressobj()
+        raw = stream.decompress(data, _EXPANDED + 1)
+        _require(_LIMIT < len(raw) <= _EXPANDED and stream.eof
+                 and not stream.unconsumed_tail and not stream.unused_data)
+        plain = json.loads(raw.decode('utf-8'))
+        clean = _validate_plain(plain, layered=True)
+        # Also reject duplicate keys, non-canonical bytes and normalization drift.
+        _require(encode(clean).encode() == raw)
+        return clean
+    except (zlib.error, ValueError, TypeError, RecursionError, OverflowError):
+        raise ValueError('压缩原型不完整或未通过校验') from None
+
+
+def validate_design(obj: dict) -> dict:
+    """Validate a persisted representation without ever recompressing an existing version."""
+    clean = expand_design(obj)
+    return obj if 'codec' in obj else clean
 
 
 _CLASS_TOKEN = re.compile(r'\.([a-zA-Z_][a-zA-Z0-9_-]*)')
@@ -294,15 +341,7 @@ def _rename_classes(doc, transform):
     return dict(doc, css=''.join(parts), screens=screens)
 
 
-def prepare_generated_design(obj):
-    """Compact only a bounded, newly generated draft. Never migrate a saved approval."""
-    try:
-        return validate_design(obj)
-    except DesignSizeError:
-        # Shape and per-field bounds were already checked. Do not attempt to
-        # recover arbitrary oversized input or suppress any content violation.
-        if _bytes(obj) > 96 * 1024:
-            raise
+def _compact_classes(obj):
     _stylesheet(obj['css'])
     counts = Counter()
 
@@ -322,6 +361,49 @@ def prepare_generated_design(obj):
     return validate_design(_rename_classes(normalized, names.__getitem__))
 
 
+def _decoration_css(css):
+    """Drop only the literal inert hint on a simple decorative pseudo-element.
+
+    New drafts only. No change to the CSS allowlist, inline styles, content,
+    grouped selectors, real controls or any saved stylesheet.
+    """
+    if 'pointer-events' not in css:
+        return css
+    parts = re.split('([{}])', css)
+    for i in range(1, len(parts), 2):
+        if parts[i] == '{' and re.fullmatch(r'\.[A-Za-z_][A-Za-z0-9_-]{0,79}::(?:before|after)',
+                                             parts[i - 1].strip()):
+            parts[i + 1] = ';'.join(item for item in parts[i + 1].split(';')
+                                    if not re.fullmatch(r'\s*pointer-events\s*:\s*none\s*', item))
+    return ''.join(parts)
+
+
+def prepare_generated_design(obj):
+    """Only the server can pack a new plain draft; the model cannot supply a codec."""
+    _require(type(obj) is dict and obj.keys() == {'summary', 'css', 'screens'}
+             and type(obj['css']) is str)
+    if _bytes(obj) > _EXPANDED:
+        raise DesignSizeError('原型超过多屏草稿上限')
+    obj = dict(obj, css=_decoration_css(obj['css']))
+    try:
+        return _validate_plain(obj)
+    except DesignSizeError:
+        pass
+    if _bytes(obj) <= 96 * 1024:
+        try:
+            return _compact_classes(obj)
+        except DesignSizeError:
+            pass  # Only a size failure may fall through. Never suppress a content error.
+    clean = _validate_plain(obj, layered=True)
+    raw = encode(clean).encode()
+    if len(raw) <= _LIMIT:
+        return _validate_plain(clean)
+    stored = {'codec': _CODEC, 'data': base64.b64encode(zlib.compress(raw, 9)).decode('ascii')}
+    _size(stored)
+    _require(expand_design(stored) == clean)
+    return stored
+
+
 _BASE = """
 *{box-sizing:border-box}
 body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;font:16px/1.5 system-ui,sans-serif}
@@ -336,7 +418,7 @@ _CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsa
 
 
 def render_design(obj: dict, page: str | None = None) -> str:
-    doc = validate_design(obj)
+    doc = expand_design(obj)
     screens = doc['screens']
     pages = {s['id'] for s in screens}
     if page is None:
@@ -356,9 +438,12 @@ def render_design(obj: dict, page: str | None = None) -> str:
                      f'#{ident}:checked~nav label[for="{ident}"]{{background:#1e40af;color:white}}'
                      f'#{ident}:focus-visible~nav label[for="{ident}"]{{outline:2px solid #2563eb}}')
     nav = '<nav aria-label="页面切换">' + ''.join(tabs) + '</nav>' if len(tabs) > 1 else ''
-    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+    html = ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
             f'<meta http-equiv="Content-Security-Policy" content="{_CSP}">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{escape(doc["summary"])}</title><style>'
             + _BASE + ''.join(rules) + _stylesheet(doc['css']) + '</style></head><body>'
             + ''.join(controls) + nav + ''.join(views) + '</body></html>')
+    if 'codec' in obj and len(html.encode()) > 256 * 1024:
+        raise DesignSizeError('原型超出离线预览容量')
+    return html

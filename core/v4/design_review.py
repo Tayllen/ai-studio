@@ -65,4 +65,7 @@ def load_approved(root, plan):
     record = json.loads(raw)
     if (record['version'], record['sha256']) != (review['version'], review['sha256']):
         raise ValueError('设计版本不匹配')
+    if isinstance(record['document'], dict) and 'codec' in record['document']:
+        from core.v4.design_document import expand_design
+        return expand_design(record['document'])
     return record['document']

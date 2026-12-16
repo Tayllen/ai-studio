@@ -95,13 +95,14 @@ def _read(conn, review, version=None, sha256=None):
 
 
 def generation_input(store, job):
+    from core.v4.design_document import expand_design
     with store.connect() as conn:
         conn.execute('BEGIN')
         r = _bound(conn, job['id'], status='designing')
         if r['approved_version'] or _source(job['id'], job['requirement'], job['plan']) != r['source_sha256']:
             raise ReviewConflict('无效的生成任务')
         previous = _read(conn, r) if r['pending_feedback'] else None
-        return {'previous': previous['document'] if previous else None, 'feedback': r['pending_feedback'],
+        return {'previous': expand_design(previous['document']) if previous else None, 'feedback': r['pending_feedback'],
                 'version': previous['version'] + 1 if previous else 1, 'source': r['source_sha256']}
 
 
@@ -130,17 +131,20 @@ def publish(store, job_id, request, document):
 
 
 def preview(store, job_id, version, page=None, *, sha256=None, mark_seen=True):
-    from core.v4.design_document import render_design
+    from core.v4.design_document import expand_design, render_design
     with store.connect() as conn:
         conn.execute('BEGIN IMMEDIATE' if mark_seen else 'BEGIN')
         r = _bound(conn, job_id)
         item = _read(conn, r, version, sha256)
-        doc = item['document']
-        html = render_design(doc, page)
+        stored = item['document']
+        doc = expand_design(stored)
+        html = render_design(stored, page)
+        storage = dict(compressed='codec' in stored, stored_bytes=len(encode(stored).encode()),
+                       expanded_bytes=len(encode(doc).encode()))
         if mark_seen and not item['previewed_at']:
             conn.execute('UPDATE design_versions SET previewed_at=? WHERE job_id=? AND version=?',
                          (_now(), job_id, version))
-        return dict(version=version, sha256=item['sha256'], summary=doc['summary'], feedback=item['feedback'],
+        return dict(version=version, sha256=item['sha256'], summary=doc['summary'], feedback=item['feedback'], storage=storage,
                     html=html, screens=[{'id': s['id'], 'title': s['title']} for s in doc['screens']],
                     page=page or doc['screens'][0]['id'])
 

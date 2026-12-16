@@ -87,6 +87,41 @@ class DesignAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/api/designs')).json()['jobs'][0]['approved_version'],2)
         self.assertEqual((await self.post('preview',{'version':1})).json()['summary'],'private source A')
 
+    async def test_packed_version_is_protected_and_tampering_blocks_actions(self):
+        from core.v4.design_document import prepare_generated_design
+        from core.v4.design_review import encode
+        await self.post('preview', {'version': 1})
+        await self.post('revise', dict(self.action, feedback='large sample'))
+        request = designs.generation_input(self.store, self.store.claim_next())
+        large = dict(summary='private revision', css='.card{padding:8px}' * 1500,
+                     screens=[dict(id=f'card{i}', title='private', html='<p>sample</p>' * 350)
+                              for i in range(16)])
+        stored = prepare_generated_design(large)
+        self.assertTrue(designs.publish(self.store, self.ident, request, stored))
+        current = self.version_hash()
+        index = await self.client.get('/api/designs')
+        for key in ('codec', 'storage', 'private', 'sample', 'expanded_bytes'):
+            self.assertNotIn(key, index.text)
+        self.assertEqual((await self.client.post(self.route+'/preview', json={'version': 2})).status_code, 401)
+        self.assertEqual((await self.post('approve', current)).status_code, 409)
+        view = await self.post('preview', {'version': 2, 'page': 'card15'})
+        self.assertEqual(view.status_code, 200)
+        self.assertEqual(view.json()['storage'], dict(compressed=True,
+                         stored_bytes=len(encode(stored).encode()), expanded_bytes=len(encode(large).encode())))
+        self.assertNotIn(stored['data'], view.text)
+        with self.store.connect() as conn:
+            conn.execute('UPDATE design_versions SET document=? WHERE version=2',
+                         (encode(dict(stored, data=stored['data'][:-8])),))
+        for name, data in [('preview', {'version': 2}), ('approve', current),
+                           ('revise', dict(current, feedback='not allowed')),
+                           ('snapshot', dict(current, width=390, page='card0'))]:
+            response = await self.post(name, data)
+            self.assertIn(response.status_code, (400, 409))
+            self.assertNotIn('private', response.text)
+        self.assertEqual(self.store.get(self.ident)['status'], 'awaiting_design')
+        self.assertIsNone(designs.index(self.store)[0]['approved_version'])
+        self.assertEqual((await self.post('preview', {'version': 1})).status_code, 200)
+
     async def test_invalid_input_does_not_mark_seen(self):
         for data in [{'version':True}, {'version':0}, {'version':'1'}, {'version':1,'path':'fake'}]:
             self.assertEqual((await self.post('preview',data)).status_code,422)

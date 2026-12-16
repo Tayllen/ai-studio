@@ -12,6 +12,7 @@ export interface DesignJob {
 export interface Preview {
   version: number
   sha256: string
+  storage?: { compressed: boolean; stored_bytes: number; expanded_bytes: number }
   html: string
   summary: string
   feedback: string
@@ -89,6 +90,13 @@ export function matches(preview: Preview | null, revision: Revision | undefined)
 }
 
 export function checkPreview(data: Preview, revision: Revision, page?: string) {
+  const size = data?.storage
+  if (size !== undefined && (!size || typeof size.compressed !== 'boolean' ||
+      !Number.isSafeInteger(size.stored_bytes) || size.stored_bytes < 1 || size.stored_bytes > 80 * 1024 ||
+      !Number.isSafeInteger(size.expanded_bytes) || size.expanded_bytes < 1 || size.expanded_bytes > 128 * 1024 ||
+      (size.compressed ? size.expanded_bytes <= 80 * 1024 : size.expanded_bytes !== size.stored_bytes))) {
+    throw new DesignError('无法核对原型容量，请刷新后重新预览。', 409)
+  }
   if (!matches(data, revision) || !data.html || typeof data.html !== 'string' ||
       !Array.isArray(data.screens) || !data.screens.length ||
       data.screens.some(s => typeof s?.id !== 'string' || !s.id || typeof s.title !== 'string') ||
