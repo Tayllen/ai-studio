@@ -213,6 +213,8 @@ class DockerAcceptanceTests(unittest.TestCase):
                       deliverables=['tests/test_main.py'])]
         jobs.save_plan(ident, {'tasks': tasks})
         jobs.approve(ident)
+        self.assertIsNone(jobs.claim_next())
+        self.assertTrue(jobs.start(ident, jobs.get(ident)['updated_at']))
         job = jobs.claim_next()
         adapter = development.DevelopmentAdapter()
         root = adapter.initialize_project(job)
@@ -234,6 +236,8 @@ class DockerAcceptanceTests(unittest.TestCase):
         self.assertFalse(list((self.base / 'artifacts').glob('*/release_*')))
         self.assertEqual(snapshot(root)['completed'], 2)
         self.assertTrue(jobs.resume(ident))
+        self.assertIsNone(jobs.claim_next())
+        self.assertTrue(jobs.start(ident, jobs.get(ident)['updated_at']))
         result = adapter.execute(jobs.claim_next(), root, control=lambda stage: jobs.set_stage(ident, stage))
         self.assertEqual(jobs.get(ident)['status'], 'delivering')
         self.assertFalse(jobs.cancel(ident))

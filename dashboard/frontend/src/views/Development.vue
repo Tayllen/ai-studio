@@ -13,6 +13,7 @@ const requirement = ref('')
 const jobs = ref<any[]>([])
 const detail = ref<any>(null)
 const submitting = ref(false)
+const starting = ref('')
 const dialog = ref(false)
 const error = ref('')
 
@@ -26,7 +27,8 @@ const states: Record<string, string> = {
   design_queued: '原型待生成',
   designing: '原型生成中',
   awaiting_design: '原型待确认',
-  approved: '等待开发',
+  awaiting_start: '待启动开发',
+  approved: '已授权 · 排队中',
   developing: '正在开发',
   pause_requested: '正在暂停 · 等待安全边界',
   paused: '已暂停',
@@ -52,15 +54,16 @@ const states: Record<string, string> = {
 }
 
 const designStages = ['design_queued', 'designing', 'awaiting_design']
-const designFlow = '开发计划审批通过后，系统会先生成视觉原型。只有在设计中心确认原型后，才会开始开发。'
+const designFlow = '确认规划后，设计师将生成原型。请在「设计中心」预览并确认设计，再返回「开发任务」授权启动。'
 const mayPause = ['approved', 'developing', 'verifying', 'building', 'testing', 'repairing']
-const mayCancel = [...mayPause, ...designStages, 'queued', 'planning', 'awaiting_approval', 'paused', 'pause_requested']
-const settled = ['completed', 'cancelled', 'paused', 'interrupted', 'failed', 'awaiting_approval', 'awaiting_design']
+const mayCancel = [...mayPause, ...designStages, 'awaiting_start', 'queued', 'planning', 'awaiting_approval', 'paused', 'pause_requested']
+const settled = ['completed', 'cancelled', 'paused', 'interrupted', 'failed', 'awaiting_approval', 'awaiting_design', 'awaiting_start']
 const workflow = ref<any>(null)
 const streamState = ref('')
 let stream: EventSource | undefined
 let selected = ''
 let selectionVersion = 0
+let queueRevision = 0
 
 // Keep the queue browsable without implicitly fetching a requirement or
 // starting an event stream just because the global project changed.
@@ -140,11 +143,12 @@ async function monitor(job: any) {
 
 async function refresh() {
   const generation = selectionVersion
+  const revision = queueRevision
   try {
 
     const data = await api('/api/jobs')
 
-    if (stopped || generation !== selectionVersion) return
+    if (stopped || generation !== selectionVersion || revision !== queueRevision) return
     const current = active.value?.job
     jobs.value = current && !data.jobs.some((row: any) => row.id === current.id)
       ? [current, ...data.jobs] : data.jobs
@@ -152,7 +156,7 @@ async function refresh() {
     if (selected) {
       const version = selectionVersion
       const data = await api('/api/jobs/' + selected)
-      if (!stopped && version === selectionVersion && data.id === selected) {
+      if (!stopped && version === selectionVersion && revision === queueRevision && data.id === selected) {
         detail.value = data
         await monitor(data)
       }
@@ -162,7 +166,7 @@ async function refresh() {
 
   } catch {
 
-    if (!stopped && generation === selectionVersion) error.value = '开发任务数据暂时无法读取'
+    if (!stopped && generation === selectionVersion && revision === queueRevision) error.value = '开发任务数据暂时无法读取'
 
   } finally {
 
@@ -173,41 +177,80 @@ async function refresh() {
   }
 }
 
-async function post(path: string, body?: unknown, version?: number) {
-
-  let key: string
-  try {
-    const result = await ElMessageBox.prompt('请输入 AI Studio 操作密钥', '操作授权', {
-      inputType: 'password', inputValue: '', confirmButtonText: '确认', cancelButtonText: '取消',
-      inputValidator: (v: string) => !!v?.trim() || '请输入操作密钥'
-    })
-    key = result.value.trim()
-  } catch {
-    return null
-  }
-  if (!key || stopped || (version != null && version !== selectionVersion)) return null
-
+async function post(path: string, body?: unknown) {
   const response = await fetch(path, {
     method: 'POST', cache: 'no-store', redirect: 'error', credentials: 'omit',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-AI-Studio-Key': key
-    },
-    body: body === undefined
-      ? undefined
-      : JSON.stringify(body)
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body)
   })
-
   if (!response.ok) {
     const data = await response.json().catch(() => null)
-    const reason = typeof data?.detail === 'string' ? data.detail : ''
-    throw new Error(reason && !reason.includes(key) ? reason : '操作失败')
+    throw new Error(typeof data?.detail === 'string' ? data.detail : '操作失败')
   }
-
   return response.json()
 }
 
+function applyUpdate(updated: any) {
+  ++queueRevision // Ignore older list/detail reads still in flight.
+  if (detail.value?.id === updated.id) {
+    ++selectionVersion
+    detail.value = updated
+    closeStream()
+    void monitor(updated).catch(() => { streamState.value = '等待刷新' })
+  }
+  const index = jobs.value.findIndex(row => row.id === updated.id)
+  if (index >= 0) jobs.value[index] = updated
+}
+
+// The sole credential-bearing request in the project flow. Bind the prompt to
+// one row and the exact revision shown, not the current selection after await.
+async function startDevelopment(job: any) {
+  const { id, title, updated_at } = job
+  if (stopped || starting.value || job.status !== 'awaiting_start' ||
+      !/^job_[0-9a-f]{16}$/.test(id) || !updated_at) return
+  const version = selectionVersion
+  starting.value = id
+  try {
+    let key: string
+    try {
+      const result = await ElMessageBox.prompt(
+        `项目：${title}（${id}）。启动后将进入开发队列，可能调用模型。请输入本次启动的操作密钥。`,
+        '授权启动开发', {
+          inputType: 'password', inputValue: '', confirmButtonText: '启动开发', cancelButtonText: '取消',
+          inputValidator: (v: string) => !!v?.trim() || '请输入操作密钥'
+        })
+      key = result.value.trim()
+    } catch { return }
+    if (!key || stopped || version !== selectionVersion) return
+    const row = jobs.value.find(item => item.id === id)
+    if (row?.status !== 'awaiting_start' || row.updated_at !== updated_at) {
+      ElMessage.warning('任务已更新，请重新核对后启动')
+      return
+    }
+    const response = await fetch(`/api/jobs/${id}/start`, {
+      method: 'POST', cache: 'no-store', redirect: 'error', credentials: 'omit',
+      headers: { 'Content-Type': 'application/json', 'X-AI-Studio-Key': key },
+      body: JSON.stringify({ updated_at }), signal: AbortSignal.timeout(15000)
+    })
+    if (stopped || version !== selectionVersion) return
+    if (!response.ok) {
+      ElMessage.error(response.status === 401 ? '操作密钥无效，未启动开发' : response.status === 409
+        ? '任务状态或版本已变化，请刷新后核对' : '无法启动开发，请检查访问权限及任务状态')
+      return
+    }
+    const updated = await response.json()
+    if (stopped || version !== selectionVersion || updated.id !== id) return
+    applyUpdate(updated)
+    ElMessage.success('启动授权已提交，请以任务状态为准')
+  } catch {
+    if (!stopped && version === selectionVersion) ElMessage.error('启动结果暂时未知，请先刷新查看任务状态')
+  } finally {
+    starting.value = ''
+  }
+}
+
 async function submit() {
+  if (submitting.value || stopped) return
 
   if (!title.value.trim() || !requirement.value.trim()) {
 
@@ -227,13 +270,14 @@ async function submit() {
     if (!job) return
     rememberSubmitted(job)
     if (stopped) return
+    ++queueRevision
     jobs.value = [job, ...jobs.value.filter(row => row.id !== job.id)]
 
     title.value = ''
     requirement.value = ''
     dialog.value = false
 
-    ElMessage.success('项目已进入开发队列')
+    ElMessage.success('已提交需求，等待项目经理规划')
 
   } catch (e) {
 
@@ -267,8 +311,15 @@ async function openDetail(row: any) {
   }
 }
 
-async function action(job: any, name: string) {
-  if (designStages.includes(job.status) && name !== 'cancel') return
+const confirmations = {
+  retry: '规划或原型设计失败时，重试可能再次调用模型。开发阶段的重试只会回到「待启动开发」，需要重新授权启动。确认重试？',
+  pause: '停止派发新任务。已发出的调用或容器会在安全边界结束，然后保存检查点。',
+  resume: '保留原方案和已完成文件，返回「待启动开发」。授权启动后才会继续执行，确认继续？',
+  cancel: '确认取消？运行中的调用会先收尾。已生成文件保留，不再继续交付。'
+}
+async function action(job: any, name: 'approve' | keyof typeof confirmations) {
+  if (stopped || (name !== 'approve' && !Object.hasOwn(confirmations, name))) return
+  if ((designStages.includes(job.status) || job.status === 'awaiting_start') && name !== 'cancel') return
 
   const version = selectionVersion
   let plan = job.plan
@@ -291,13 +342,9 @@ async function action(job: any, name: string) {
   try {
 
     await ElMessageBox.confirm(
-      ({
-        approve: needsDesignReview(plan) ? `确认审批此开发计划？${designFlow}` : '确认此开发方案？',
-        retry: '重试会复核并保留已完成文件，恢复失败及受阻任务，再执行验收。可能调用模型，确认重试？',
-        pause: '停止派发新任务。已发出的调用或容器会在安全边界结束，然后保存检查点。',
-        resume: '沿用已审批方案和已验证文件，恢复剩余工作？',
-        cancel: '确认取消？运行中的调用会先收尾。已生成文件保留，不再继续交付。'
-      } as Record<string, string>)[name] || '确认操作？',
+      name === 'approve'
+        ? (needsDesignReview(plan) ? `确认此规划？${designFlow}` : '确认此规划？确认后进入「待启动开发」，不会自动开工。')
+        : confirmations[name],
       '操作确认', { confirmButtonText: '确认', cancelButtonText: '取消' }
     )
 
@@ -308,27 +355,10 @@ async function action(job: any, name: string) {
   try {
 
     if (stopped || version !== selectionVersion) return
-    const updated = await post(
-      '/api/jobs/' + job.id + '/' + name, undefined, version
-    )
-
+    const updated = await post(`/api/jobs/${encodeURIComponent(job.id)}/${name}`)
     if (!updated || stopped || version !== selectionVersion || updated.id !== job.id) return
-    if (detail.value?.id === job.id) {
-      ++selectionVersion
-      detail.value = updated
-      closeStream()
-      void monitor(updated).catch(() => { streamState.value = '等待刷新' })
-    }
-
-    const index = jobs.value.findIndex(
-      item => item.id === job.id
-    )
-
-    if (index >= 0) {
-      jobs.value[index] = updated
-    }
-
-    ElMessage.success('操作成功')
+    applyUpdate(updated)
+    ElMessage.success(updated.status === 'awaiting_start' ? '待启动开发，请核对后单独授权启动' : '操作成功')
 
   } catch (e) {
 
@@ -354,7 +384,7 @@ onUnmounted(() => {
 
       <div>
         <h1>开发任务中心</h1>
-        <p>需求提交 · 开发方案审批 · LangGraph 运行监控</p>
+        <p>提交需求 · 确认规划与设计 · 授权启动开发</p>
       </div>
 
       <el-button type="primary" @click="dialog = true">
@@ -365,7 +395,7 @@ onUnmounted(() => {
     </header>
 
     <el-alert
-      title="提交需求后，系统会生成开发计划。新视觉方案需先审批计划，再生成原型，在设计中心确认原型后才会开始开发。其他方案审批通过后直接进入开发。"
+      title="提交需求后生成规划。有界面的项目还需预览并确认设计。确认不会自动开工，只有点击「启动开发」时才需要操作密钥。"
       type="info"
       :closable="false"
       show-icon
@@ -407,7 +437,7 @@ onUnmounted(() => {
           min-width="200"
         />
 
-        <el-table-column label="操作" min-width="230">
+        <el-table-column label="操作" min-width="245">
 
           <template #default="{ row }">
 
@@ -434,8 +464,12 @@ onUnmounted(() => {
               type="success"
               @click.stop="action(row, 'approve')"
             >
-              审批
+              确认规划
             </el-button>
+
+            <el-button v-if="row.status === 'awaiting_start'" type="primary" size="small"
+              :loading="starting === row.id" :disabled="!!starting"
+              @click.stop="startDevelopment(row)">启动开发</el-button>
 
             <el-button
               v-if="['failed','interrupted'].includes(row.status)"
@@ -480,9 +514,15 @@ onUnmounted(() => {
         {{ states[detail.status] || detail.status }}
       </p>
 
-      <div v-if="needsDesignReview(detail.plan) || designStages.includes(detail.status)" class="design-review">
+      <div v-if="detail.status === 'awaiting_start'" class="design-review">
+        <el-alert title="待启动开发" type="warning" :closable="false"
+          :description="needsDesignReview(detail.plan) ? '规划与设计已确认。授权启动后才会执行开发任务。' : '规划已确认。授权启动后才会执行开发任务。'" />
+        <el-button type="primary" :loading="starting === detail.id" :disabled="!!starting"
+          @click="startDevelopment(detail)"><Rocket :size="16" />启动开发</el-button>
+      </div>
+      <div v-else-if="needsDesignReview(detail.plan) || designStages.includes(detail.status)" class="design-review">
         <el-alert
-          :title="detail.status === 'awaiting_design' ? '原型已生成，请前往设计中心确认' : '新视觉方案审批流程'"
+          :title="detail.status === 'awaiting_design' ? '原型已生成，请前往设计中心确认' : '视觉方案确认流程'"
           :description="designFlow"
           :type="detail.status === 'awaiting_design' ? 'warning' : 'info'"
           :closable="false"
@@ -573,6 +613,7 @@ onUnmounted(() => {
       width="min(720px, 95vw)"
     >
 
+      <p>提交后项目经理会调用模型生成规划，可能消耗模型额度，不会自动启动开发。</p>
       <el-form label-position="top">
 
         <el-form-item label="项目名称">

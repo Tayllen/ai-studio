@@ -71,14 +71,30 @@ async def run():
             for line in sys.stdin:
                 payload = json.loads(line)
                 path = payload['path']
+                start = f'/api/jobs/{ident}/start'
+                headers = payload['headers']
                 assert (path == '/api/designs' or path.startswith('/api/designs/'+ident+'/')
                         or (payload['method'] == 'GET' and path in
-                            ('/api/jobs?monitor=true', f'/api/jobs/{ident}/plan-summary')))
-                resp = await client.request(payload['method'],path,headers=payload['headers'],content=payload.get('body'))
+                            ('/api/jobs', '/api/jobs?monitor=true', f'/api/jobs/{ident}/plan-summary'))
+                        or (payload['method'] == 'POST' and path == start))
+                assert ('X-AI-Studio-Key' in headers) == (path == start)
+                resp = await client.request(payload['method'], path, headers=headers, content=payload.get('body'))
                 if resp.is_success and path.endswith('/revise'):
                     generate(True)
                 if resp.is_success and path.endswith('/approve'):
-                    assert store.get(ident)['status']=='approved' and service.index(store)[0]['approved_version']==2
+                    saved = store.get(ident)
+                    assert saved['status'] == 'awaiting_start' and saved['project_id'] is None
+                    assert service.index(store)[0]['approved_version'] == 2 and store.claim_next() is None
+                    body = {'updated_at': saved['updated_at']}
+                    for hdr in ({}, {'X-AI-Studio-Key': 'wrong'}):
+                        assert (await client.post(start, json=body, headers=hdr)).status_code == 401
+                    assert store.get(ident) == saved and store.claim_next() is None
+                if path == start:
+                    assert resp.status_code == 200 and resp.json()['status'] == 'approved'
+                    authorized = store.claim_next()
+                    assert authorized['status'] == 'developing' and authorized['id'] == ident
+                    assert service.approved_job(store, authorized)['plan']['design_review']['version'] == 2
+                    assert not settings.WORKSPACE_DIR.exists()  # never invoke the actual worker
                 print(json.dumps({'status':resp.status_code,'contentType':resp.headers['content-type'],
                                   'body':base64.b64encode(resp.content).decode()}),flush=True)
 

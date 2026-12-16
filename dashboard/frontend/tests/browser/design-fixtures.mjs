@@ -31,22 +31,21 @@ export function createDesignFixture(files, key) {
 
   function reply(req) {
     const { url, method, headers = {}, body: raw } = req
-    if (url === origin + '/api/jobs?monitor=true' && method === 'GET' && !Object.keys(headers).some(k => /^(x-ai-studio-key|authorization|cookie)$/i.test(k))) {
+    if (Object.keys(headers).some(k => /^(x-ai-studio-key|authorization|cookie)$/i.test(k)) ||
+        (method === 'GET' && raw != null)) return null
+    if (url === origin + '/api/jobs?monitor=true' && method === 'GET') {
       return { json: { jobs: jobs.map(({id,title,updated_at,status}) => ({id,title,updated_at,status,created_at:updated_at,project_id:null,has_plan:true})) } }
     }
     if (typeof url !== 'string' || !(url === origin || url.startsWith(origin + '/')) ||
         /[?#]/.test(url) || url.includes(key) || (raw != null && (typeof raw !== 'string' || raw.includes(key)))) return null
     const path = url.slice(origin.length)
-    const credentials = Object.keys(headers).filter(name => /^(x-ai-studio-key|authorization|cookie)$/i.test(name))
     if (method === 'GET') {
-      if (credentials.length) return null
       if (path === '/api/designs') return { json: { jobs: structuredClone(jobs) } }
       if (path.startsWith('/api/designs/')) return null
       return dashboardReply(files, key, req)
     }
     const match = /^\/api\/designs\/([^/]+)\/(preview|snapshot|approve|revise)$/.exec(path)
-    if (method !== 'POST' || !match || credentials.length !== 1 ||
-        credentials[0].toLowerCase() !== 'x-ai-studio-key' || headers[credentials[0]] !== key) return null
+    if (method !== 'POST' || !match) return null
     const [, id, action] = match
     let body
     try { body = JSON.parse(raw) } catch { return null }
@@ -67,16 +66,16 @@ export function createDesignFixture(files, key) {
       if (!exact('version', 'sha256', 'page', 'width') || ![390, 768, 1280].includes(width)) return null
       response = { contentType: 'image/png', body: png }
     } else {
-      if (job.status !== 'awaiting_design' || current !== job.versions[0]) return null
+      if (job.status !== 'awaiting_design' || job.approved_version !== null || current !== job.versions[0]) return null
       if (action === 'approve') {
         if (!exact('version', 'sha256')) return null
-        job.status = 'approved'
+        job.status = 'awaiting_start'
         job.approved_version = version
       } else {
         if (!exact('version', 'sha256', 'feedback') || typeof feedback !== 'string' || !feedback.trim() || feedback.length > 2000) return null
         job.status = 'design_queued'
       }
-      response = { json: job }
+      response = { json: { status: job.status } }
     }
     posts.push({ id, action, body })
     return response

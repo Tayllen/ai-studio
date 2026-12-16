@@ -17,31 +17,46 @@ const posts = []
 const confirmations = []
 const emitted = []
 const failures = []
+const warnings = []
+const prompts = []
+const selected = vue.ref('')
+let promptResult = async () => ({value:'fixture'})
 let cleanup
 class LocalStream {
   constructor(url) { this.url = url; streams.push(this) }
   close() { this.closed = true }
   update(payload) { this.onmessage({ data: JSON.stringify(payload) }) }
 }
-const job = { id: 'job_0123456789abcdef', status: 'developing' }
+const job = { id: 'job_0123456789abcdef', title:'Sample', status: 'developing', updated_at:'2026-01-01T00:00:00+08:00' }
 let currentJob = job
 const data = { thread: 'test-thread', nodes: [], events: [], checkpoints: [], completed: 1, total: 2 }
 const imports = {
   vue: { ...vue, onMounted: () => {}, onUnmounted: fn => { cleanup = fn } },
   'element-plus': {
-    ElMessage: { error: e => failures.push(e), success() {} },
-    ElMessageBox: { confirm: async message => { confirmations.push(message); return true }, prompt: async () => ({ value: 'fixture' }) }
+    ElMessage: { error: e => failures.push(e), warning: e => warnings.push(e), success() {} },
+    ElMessageBox: { confirm: async message => { confirmations.push(message); return true }, prompt: async (message, title, options) => {
+      prompts.push({message,title})
+      assert.equal(options.inputType,'password');assert.equal(options.inputValue,'')
+      return promptResult()
+    } }
   },
   'lucide-vue-next': {},
-  '../services/monitorProjects': { rememberSubmitted() {}, useMonitorProjects: () => ({ selected: vue.ref(''), project: vue.ref() }) },
+  '../services/monitorProjects': { rememberSubmitted() {}, useMonitorProjects: () => ({ selected, project: vue.ref() }) },
   '../services/api': { api: async url => url.endsWith('/workflow') ? { workflow: data } : { ...currentJob } }
 }
 async function request(url, options) {
   assert.equal(options.method, 'POST')
-  assert.equal(options.headers['X-AI-Studio-Key'], 'fixture')
+  const start = url.endsWith('/start')
+  const key = options.headers['X-AI-Studio-Key']
+  assert.equal(Object.hasOwn(options.headers,'X-AI-Studio-Key'),start)
+  assert.equal(options.redirect,'error');assert.equal(options.credentials,'omit')
   posts.push(url)
+  if (start) {
+    assert.deepEqual(JSON.parse(options.body), { updated_at:job.updated_at })
+    if (key !== 'fixture') return { ok:false, status:401, json:async()=>({detail:key}) }
+  }
   const status = url.endsWith('/pause') ? 'pause_requested' : url.endsWith('/cancel') ? 'cancelled'
-    : url.endsWith('/approve') && currentJob.plan?.design_review?.enabled === true ? 'design_queued' : 'approved'
+    : url.endsWith('/approve') && currentJob.plan?.design_review?.enabled === true ? 'design_queued' : start ? 'approved' : 'awaiting_start'
   return { ok: true, json: async () => ({ ...currentJob, status }) }
 }
 const compiled = {}
@@ -68,21 +83,21 @@ async function test() {
   assert(streams[1].closed)
   assert.equal(vm.jobs.value[0].status, 'paused')
   await vm.action(job, 'resume')
-  assert.equal(vm.detail.value.status, 'approved')
+  assert.equal(vm.detail.value.status, 'awaiting_start')
   streams[0].update({ status: 'cancelled', workflow: null })
-  assert.equal(vm.detail.value.status, 'approved', 'an old connection must not overwrite a later selection')
+  assert.equal(vm.detail.value.status, 'awaiting_start', 'an old connection must not overwrite a later selection')
   assert.deepEqual(posts, ['pause', 'resume'].map(action => `/api/jobs/${job.id}/${action}`))
 
   const summary = { ...job, status: 'awaiting_approval' }
   for (const enabled of [false, 'true', undefined]) {
     currentJob = { ...summary, plan: { design_review: { enabled } } }
     await vm.action(currentJob, 'approve')
-    assert.equal(confirmations.at(-1), '确认此开发方案？')
-    assert.equal(vm.detail.value.status, 'approved')
+    assert.match(confirmations.at(-1), /确认此规划.*待启动开发.*不会自动开工/)
+    assert.equal(vm.detail.value.status, 'awaiting_start')
   }
   currentJob = { ...summary, plan: { design_review: { enabled: true } } }
   await vm.action(summary, 'approve') // The list entry may not include its plan.
-  assert.match(confirmations.at(-1), /审批.*生成.*原型.*设计中心确认.*才会开始开发/)
+  assert.match(confirmations.at(-1), /确认.*生成.*原型.*设计中心.*确认设计.*授权启动/)
   assert.equal(posts.at(-1), `/api/jobs/${job.id}/approve`)
   assert.equal(vm.detail.value.status, 'design_queued')
   const designStream = streams.at(-1)
@@ -96,6 +111,7 @@ async function test() {
     const designJob = { ...currentJob, status }
     assert(vm.states[status].includes(label))
     assert(vm.mayCancel.includes(status) && !vm.mayPause.includes(status))
+    await vm.startDevelopment(designJob)
     vm.openDesign(designJob)
     assert.deepEqual(emitted.pop(), ['open-design', job.id])
     const before = posts.length
@@ -107,9 +123,41 @@ async function test() {
   }
   await vm.action({ ...currentJob, status: 'failed' }, 'retry')
   assert.equal(posts.at(-1), `/api/jobs/${job.id}/retry`)
+  assert.equal(prompts.length,0)
+  assert.equal(vm.states.awaiting_start,'待启动开发')
+  assert(vm.mayCancel.includes('awaiting_start') && !vm.mayPause.includes('awaiting_start'))
+  const ready = { ...job, status:'awaiting_start' }
+  currentJob = ready
+  vm.jobs.value = [{...ready}]
+  const count = posts.length
+  await vm.action(ready,'start') // cannot reach the generic password-free endpoint
+  await vm.startDevelopment({...ready,id:'bad/path'})
+  assert.equal(prompts.length,0)
+  promptResult = async () => { throw 'cancel' }
+  await vm.startDevelopment(ready)
+  promptResult = async () => { selected.value = 'another';return {value:'fixture'} }
+  await vm.startDevelopment(ready)
+  promptResult = async () => { vm.jobs.value[0].updated_at='new';return {value:'fixture'} }
+  await vm.startDevelopment(ready)
+  assert.equal(posts.length,count)
+  assert.equal(warnings.length,1)
+  vm.jobs.value = [{...ready}]
+  promptResult = async () => ({value:'should-not-echo'})
+  await vm.startDevelopment(ready)
+  assert.deepEqual(failures,['操作密钥无效，未启动开发']); failures.length = 0
+  assert.equal(vm.jobs.value[0].status,'awaiting_start')
+  const hold = Promise.withResolvers()
+  promptResult = () => hold.promise
+  const first = vm.startDevelopment(ready)
+  await vm.startDevelopment(ready)
+  assert.equal(prompts.length,5)
+  assert(prompts.every(p=>p.message.includes(job.id)&&p.message.includes(job.title)))
+  hold.resolve({value:'fixture'});await first
+  assert.equal(vm.jobs.value[0].status,'approved')
+  assert.deepEqual(posts.slice(count),Array(2).fill(`/api/jobs/${job.id}/start`))
   cleanup()
   assert(streams.every(stream => stream.closed))
   assert.deepEqual(failures, [])
-  console.log('Vue setup: SSE, pause/resume, design review, cancellation, retry and cleanup OK')
+  console.log('Vue setup: keyless review and controls, start credential scope, stale binding, wrong key and duplicate click OK')
 }
 test().catch(error => { console.error(error); process.exitCode = 1 })

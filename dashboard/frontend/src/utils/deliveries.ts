@@ -72,28 +72,27 @@ export class DeliveryError extends Error {
   }
 }
 
-// Only a single, explicitly authorized POST receives a key. Never follow a
-// redirect carrying the custom header, and never display an echoed credential.
-export async function request(url: string, signal: AbortSignal, auth?: { key: string; path: string | undefined }) {
+// Preview sends just the selected path; the ZIP endpoint expects a bodyless POST.
+export async function request(url: string, signal: AbortSignal, post?: { path?: string }) {
   const init: RequestInit = {
     method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store',
     signal: AbortSignal.any([signal, AbortSignal.timeout(60000)])
   }
-  if (auth) {
+  if (post) {
     init.method = 'POST'
-    const headers: Record<string, string> = { 'X-AI-Studio-Key': auth.key }
-    if (auth.path !== undefined) {
-      headers['Content-Type'] = 'application/json'
-      init.body = JSON.stringify({ path: auth.path })
+    if (post.path !== undefined) {
+      init.headers = { 'Content-Type': 'application/json' }
+      init.body = JSON.stringify({ path: post.path })
     }
-    init.headers = headers
   }
   const response = await fetch(url, init)
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      throw new DeliveryError(`请求被拒绝（HTTP ${response.status}）`, response.status)
+    }
     const data = await response.json().catch(() => null)
     const reason = typeof data?.detail === 'string' ? data.detail.trim() : ''
-    throw new DeliveryError(reason && !(auth && reason.includes(auth.key))
-      ? reason : `请求失败（HTTP ${response.status}）`, response.status)
+    throw new DeliveryError(reason || `请求失败（HTTP ${response.status}）`, response.status)
   }
   return response
 }

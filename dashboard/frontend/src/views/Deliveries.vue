@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { ElMessageBox } from 'element-plus'
 import { Copy, Download, FileText, RefreshCw, Search, ShieldCheck } from 'lucide-vue-next'
 import { useMonitorProjects } from '../services/monitorProjects'
 import DeliveryFileTree from '../components/DeliveryFileTree.vue'
@@ -153,19 +152,6 @@ async function copyPath() {
   }
 }
 
-async function authorize(kind: Operation) {
-  try {
-    const result = await ElMessageBox.prompt('请输入 AI Studio 操作密钥',
-      kind === 'preview' ? '授权预览文件' : '授权下载 ZIP', {
-        inputType: 'password', confirmButtonText: '确认', cancelButtonText: '取消',
-        inputValidator: (value: string) => !!value?.trim() || '请输入操作密钥'
-      })
-    return result.value.trim()
-  } catch {
-    return ''
-  }
-}
-
 async function access(kind: Operation) {
   const current = detail.value
   const path = kind === 'preview' ? file.value?.path : undefined
@@ -176,10 +162,7 @@ async function access(kind: Operation) {
   notice.value = ''
   if (kind === 'preview') preview.value = null
   try {
-    const key = await authorize(kind)
-    // A prompt may resolve after navigation, revalidation or unmount.
-    if (!key || task.signal.aborted) return
-    const response = await request(`${releaseURL(current)}/${kind}`, task.signal, { key, path })
+    const response = await request(`${releaseURL(current)}/${kind}`, task.signal, { path })
     if (task.signal.aborted) return
     if (kind === 'preview') {
       const data = await response.json()
@@ -344,7 +327,7 @@ onBeforeUnmount(() => {
                 <small class="hash">SHA-256 · {{ file.sha256 || '—' }}</small>
                 <pre v-if="preview !== null" aria-label="文件内容">{{ preview }}</pre>
                 <p v-if="preview === ''">空文件</p>
-                <p v-else-if="preview === null && verified">选择文件并授权后，以纯文本查看内容。</p>
+                <p v-else-if="preview === null && verified">选择文件后点击「预览文件」，以纯文本查看内容。</p>
               </div>
             </div>
           </template>

@@ -1,4 +1,4 @@
-"""Metadata is public to the local dashboard. Every content read/export/action requires control."""
+"""Metadata is public to the local dashboard. All project actions require a local origin."""
 import sqlite3
 from contextlib import contextmanager
 from typing import Annotated, Literal
@@ -7,12 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from dashboard.backend.api import jobs
-from dashboard.backend.security import require_control
+from dashboard.backend.security import require_local
 from dashboard.backend.services import designs
 from dashboard.backend.services.design_snapshot import capture, BrowserBusy, BrowserUnavailable
 
 router = APIRouter(prefix='/api/designs')
-_PROTECTED = [Depends(require_control)]
+_PROTECTED = [Depends(require_local)]
 _HEADERS = {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}
 JobID = Annotated[str, Path(pattern=r'^job_[0-9a-f]{16}$')]
 

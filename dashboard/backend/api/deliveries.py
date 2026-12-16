@@ -1,4 +1,4 @@
-"""No source bytes on public endpoints. A ZIP is complete and verified before its first byte is sent."""
+"""Only local POSTs return file bytes. A ZIP is verified before its first byte is sent."""
 import tempfile
 import threading
 import zipfile
@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from dashboard.backend import settings
-from dashboard.backend.security import require_control
+from dashboard.backend.security import require_local
 from dashboard.backend.services import job_store
 from dashboard.backend.services.deliveries import DeliveryCatalog, UnknownRelease
 from dashboard.backend.services.release_files import InvalidRelease, UnsupportedPreview
@@ -59,7 +59,7 @@ def detail(project_id: str, release_id: str, response: Response):
         return catalog.detail(project_id, release_id)
 
 
-@router.post(BASE + '/preview', dependencies=[Depends(require_control)])
+@router.post(BASE + '/preview', dependencies=[Depends(require_local)])
 def preview(project_id: str, release_id: str, body: Preview, response: Response):
     response.headers.update(_HEADERS)
     with _catalog() as catalog:
@@ -84,7 +84,7 @@ class _ZipResponse(StreamingResponse):
             self.stream.close()
 
 
-@router.post(BASE + '/download', dependencies=[Depends(require_control)])
+@router.post(BASE + '/download', dependencies=[Depends(require_local)])
 def download(project_id: str, release_id: str):
     if not _DOWNLOADS.acquire(blocking=False):
         raise HTTPException(429, '并发下载过多，请稍后重试')

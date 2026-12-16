@@ -43,6 +43,12 @@ class DesignWorkflow(unittest.TestCase):
         self.assertTrue(self.store.approve(self.ident))
         self.assertEqual(self.job()['status'], 'design_queued')
 
+    def start(self):
+        job = self.job()
+        self.assertEqual(job['status'], 'awaiting_start')
+        self.assertIsNone(self.store.claim_next())
+        self.assertEqual(self.store.start(self.ident, job['updated_at'])['status'], 'approved')
+
     def job(self):
         return self.store.get(self.ident)
 
@@ -85,7 +91,8 @@ class DesignWorkflow(unittest.TestCase):
         self.assertIn('a private requirement', prompt)
         with self.assertRaises(designs.ReviewConflict):
             self.act(first)
-        self.assertEqual(self.act(second)['status'], 'approved')
+        self.assertEqual(self.act(second)['status'], 'awaiting_start')
+        self.start()
         with self.assertRaises(designs.ReviewConflict):
             self.act(second, feedback='another change')
         self.worker.process_job(self.store.claim_next())
@@ -114,7 +121,8 @@ class DesignWorkflow(unittest.TestCase):
         with self.assertRaises(designs.ReviewConflict):
             self.act(version)
         self.assertEqual(self.see()['html'].count('中'), 21000)
-        self.assertEqual(self.act(version)['status'], 'approved')
+        self.assertEqual(self.act(version)['status'], 'awaiting_start')
+        self.start()
         self.execution.assert_not_called()
 
     def test_packed_design_revisions_approval_and_development(self):
@@ -143,7 +151,8 @@ class DesignWorkflow(unittest.TestCase):
         self.see(2)
         with self.assertRaises(designs.ReviewConflict):
             self.act(first)
-        self.assertEqual(self.act(second)['status'], 'approved')
+        self.assertEqual(self.act(second)['status'], 'awaiting_start')
+        self.start()
         self.worker.process_job(self.store.claim_next())
         self.execution.assert_called_once()
         job, directory = self.execution.call_args.args
@@ -177,6 +186,8 @@ class DesignWorkflow(unittest.TestCase):
                                      'design_review': {'enabled': True}})
         self.assertNotIn('design_review', self.store.get(other)['plan'])
         self.assertTrue(self.store.approve(other))
+        self.assertIsNone(self.store.claim_next())
+        self.assertTrue(self.store.start(other, self.store.get(other)['updated_at']))
         self.assertEqual(self.store.claim_next()['status'], 'developing')
         self.assertTrue(self.store.cancel(self.ident))
         self.assertEqual(self.job()['status'], 'cancelled')
@@ -235,6 +246,7 @@ class DesignWorkflow(unittest.TestCase):
         version = self.generate()
         self.see()
         self.act(version)
+        self.start()
         with self.store.connect() as conn:
             conn.execute("UPDATE design_versions SET feedback='modified' WHERE job_id=?", (self.ident,))
         self.worker.process_job(self.store.claim_next())
@@ -255,11 +267,14 @@ class DesignWorkflow(unittest.TestCase):
         version = self.generate()
         self.see()
         self.act(version)
+        self.start()
         self.assertTrue(self.store.pause(self.ident))
         self.assertTrue(self.store.resume(self.ident))
+        self.start()
         self.assertEqual(self.store.claim_next()['status'], 'developing')
         self.store.recover_interrupted()
         self.assertTrue(self.store.retry(self.ident))
+        self.start()
         self.worker.process_job(self.store.claim_next())
         self.assertEqual(self.job()['status'], 'completed')
         self.router.invoke.assert_called_once()
@@ -288,6 +303,8 @@ class DesignWorkflow(unittest.TestCase):
             conn.execute("UPDATE jobs SET plan=?,status='awaiting_approval' WHERE id=?", (json.dumps(PLAN), ident))
         reopened = JobStore(self.store.db_path)
         self.assertTrue(reopened.approve(ident))
+        self.assertEqual(reopened.get(ident)['status'], 'awaiting_start')
+        self.assertTrue(reopened.start(ident, reopened.get(ident)['updated_at']))
         job = reopened.claim_next()
         self.assertEqual((job['id'], job['status']), (ident, 'developing'))
         self.worker.process_job(job)
@@ -331,6 +348,8 @@ class DesignGraph(unittest.TestCase):
             view = designs.preview(store, ident, number)
             self.assertFalse((root/ident).exists())
             designs.decide(store, ident, number, view['sha256'], feedback='change title' if number==1 else None)
+        self.assertIsNone(store.claim_next())
+        self.assertTrue(store.start(ident, store.get(ident)['updated_at']))
         worker.process_job(store.claim_next())
         self.assertEqual(store.get(ident)['status'], 'completed',store.get(ident)['error'])
         self.assertEqual([item[0] for item in calls],['designer','designer','frontend_web','tester'])

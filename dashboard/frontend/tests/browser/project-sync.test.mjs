@@ -35,7 +35,7 @@ test('a successful job creation is the current project, not a fallback workspace
     if (u.origin !== origin || data.url.includes(key) || data.body?.includes(key)) {
       errors.push('unexpected destination or key'); return route.abort()
     }
-    if (data.method === 'POST' && path === '/api/jobs' && auth === key) {
+    if (data.method === 'POST' && path === '/api/jobs' && auth === undefined) {
       if (JSON.parse(data.body).requirement !== 'private-fixture') errors.push('wrong requirement')
       writes.push(path); jobs = [job, old]
       return route.fulfill({status:201,json:{...job, requirement:'private-fixture'}})
@@ -73,11 +73,12 @@ test('a successful job creation is the current project, not a fallback workspace
     await button(p,'新建开发项目').click()
     const dialog = p.locator('.el-dialog:visible')
     await dialog.locator('input').fill(job.title);await dialog.locator('textarea').fill('private-fixture')
-    const prompt = p.locator('.el-message-box:visible')
-    await button(dialog,'提交开发需求').click();await button(prompt,'取消').click()
+    await button(dialog,'取消').click();await dialog.waitFor({state:'hidden'})
     assert.equal(writes.length,0);assert.match(await p.getByTestId('development-current').innerText(),/历史订单/)
-    await button(dialog,'提交开发需求').click();await prompt.locator('input[type=password]').fill(key)
-    await button(prompt,'确认').click();await dialog.waitFor({state:'hidden'})
+    await button(p,'新建开发项目').click()
+    await dialog.locator('input').fill(job.title);await dialog.locator('textarea').fill('private-fixture')
+    await button(dialog,'提交开发需求').click();await dialog.waitFor({state:'hidden'})
+    assert.equal(await p.locator('input[type=password]:visible').count(),0)
     await p.getByTestId('development-current').filter({hasText:job.id}).waitFor()
     await q.getByTestId('quality-empty').waitFor();await policy.waitFor({state:'hidden'})
     await d.getByTestId('delivery-empty').waitFor()

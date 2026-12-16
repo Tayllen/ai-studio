@@ -14,7 +14,8 @@ const frontend = new URL('../../', import.meta.url)
 
 export async function assets() {
   const bundle = await build({ root: fileURLToPath(frontend), logLevel: 'error',
-    mode: 'production', envFile: false, build: { write: false, copyPublicDir: false } })
+    mode: 'production', envFile: false, configLoader: 'runner',
+    build: { write: false, copyPublicDir: false } })
   const files = new Map()
   for (const part of [bundle].flat()) {
     for (const item of part.output) {
@@ -60,18 +61,18 @@ const responses = new Map(Object.entries({
   '/api/deliveries/browser/modified': { ...detail, ...old, issues: ['存在清单外文件'] }
 }))
 
-export function reply(files, key, { url, method, headers, body }) {
-  const { origin: target, pathname, search } = new URL(url)
-  if (target !== origin || url.includes(key) || body?.includes(key)) return null
-  const auth = headers['x-ai-studio-key']
-  if (method === 'GET' && auth === undefined) {
+export function reply(files, key, { url, method, headers = {}, body }) {
+  const { origin: target, pathname, search, hash, username, password } = new URL(url)
+  if (target !== origin || hash || username || password || url.includes(key) || body?.includes(key) ||
+      Object.keys(headers).some(name => /^(x-ai-studio-key|authorization|cookie)$/i.test(name))) return null
+  if (method === 'GET' && body == null) {
     if (url === origin + '/api/jobs?monitor=true') return { json: {jobs:[]} }
     if (url === origin + qualityURL) return { json: qualityDetail }
     if (search) return null
     if (files.has(pathname)) return files.get(pathname)
     if (responses.has(pathname)) return { json: responses.get(pathname) }
   }
-  if (method === 'POST' && !search && auth === key) {
+  if (method === 'POST' && !search) {
     if (pathname === `${release}/preview` && body === JSON.stringify({ path: file })) {
       return { json: { path: file, content: preview } }
     }

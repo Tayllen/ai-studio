@@ -49,7 +49,7 @@ const prototypes: Record<string, Activity> = {
 const inactive: Record<string, string> = {
   failed: '任务失败', cancelled: '任务已取消', interrupted: '任务已中断',
   cancel_requested: '正在取消', paused: '已暂停', pause_requested: '正在暂停',
-  completed: '任务已完成', approved: '等待开发'
+  completed: '任务已完成', awaiting_start: '待启动开发', approved: '等待开发'
 }
 
 const plan = computed(() => {
@@ -125,10 +125,9 @@ const agents = computed(() => {
   const p = project.value
   const status = p?.job?.status ?? p?.status ?? ''
   const stopLabel = inactive[status]
-  // 'approved' is also the resume/retry queue. A bound workspace keeps its
-  // recorded completions even while waiting to be claimed by the Worker.
+  // Keep recorded completions when a retry is waiting for an explicit start.
   const preparing = !!p?.job && (!!designer.value || ['queued', 'planning', 'awaiting_approval'].includes(status) ||
-    (status === 'approved' && !p.job.project_id))
+    (['awaiting_start', 'approved'].includes(status) && !p.job.project_id))
   const planned = new Map<string, string[]>()
   for (const task of plan.value?.tasks ?? []) {
     const titles = planned.get(task.role) ?? []

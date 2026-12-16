@@ -6,7 +6,7 @@ const vue = require('vue')
 const ts = require('typescript')
 const { parse, compileScript, compileStyle } = require('vue/compiler-sfc')
 
-const requests = [], prompts = [], copied = [], downloads = [], urls = [], revoked = [], deferred = []
+const requests = [], copied = [], downloads = [], urls = [], revoked = [], deferred = []
 let attached = null, clipboardEnabled = true
 const browser = {
   // Deliberately allow responses after abort to exercise the stale-result guards.
@@ -27,8 +27,6 @@ const imports = {
   vue,
   '../services/monitorProjects': { useMonitorProjects: () => ({ projects:vue.ref([]),
     selected:vue.ref(''), project:vue.ref(), ready:vue.ref(true), monitorError:vue.ref('') }) },
-  'element-plus': { ElMessageBox: { prompt: (_, title, options) =>
-    new Promise((resolve, reject) => prompts.push({ title, options, resolve, reject })) } },
   'lucide-vue-next': Object.fromEntries(['Copy', 'Download', 'FileText', 'RefreshCw', 'Search', 'ShieldCheck']
     .map(name => [name, () => vue.h('i')]))
 }
@@ -95,24 +93,14 @@ async function reply(payload, status = 200, request = last()) {
   request.resolve({ ok: status === 200, status, json: async () => structuredClone(payload), blob: async () => payload })
   await flush()
 }
-async function ask(label) {
-  const count = prompts.length, initial = requests.length
-  await click(label)
-  assert.equal(prompts.length, count + 1); assert.equal(requests.length, initial)
-  const p = prompts.at(-1)
-  assert.equal(p.options.inputType, 'password'); assert(!p.options.inputValue)
-  return p
-}
-async function authorize(label, value) {
+async function post(label) {
   const initial = requests.length
-  const p = await ask(label)
-  if (value === null) p.reject('cancel')
-  else p.resolve({ value })
-  await flush()
-  if (!value?.trim()) return assert.equal(requests.length, initial)
+  await click(label)
   assert.equal(requests.length, initial + 1)
-  assert.equal(last().method, 'POST'); assert.equal(last().headers['X-AI-Studio-Key'], value.trim())
-  assert(!last().url.includes(value.trim())); assert(!last().body?.includes(value.trim()))
+  assert.equal(last().method, 'POST')
+  assert(!nodes('input').some(n => n.props.type === 'password'))
+  assert.doesNotMatch(text(), /密钥|授权/)
+  return last()
 }
 
 const newest = { project_id: 'ui/甲 +', project_name: '订单面板', release_id: 'v1/?#', job_id: 'Job-Primary',
@@ -152,10 +140,11 @@ async function test() {
   await reply(modified); await reply(detail, 200, first)
   assert.match(text(), /旧版交付.*校验值不同/); assert.match(text(), /测试用例—修复次数—工作流耗时—流水线耗时—/)
   await click('文件清单')
+  const blocked = requests.length
   for (const label of ['预览文件', '下载 ZIP']) {
     const b = button(label); assert(b.disabled); b.onClick(); await flush()
   }
-  assert.equal(prompts.length, 0)
+  assert.equal(requests.length, blocked)
   byLabel('同项目历史版本').props.onChange({ target: { value: newest.release_id } }); await flush()
   assert.equal(last().url, base); await reply({ ...detail, ...other, integrity: 'verified' })
   assert(text().includes('版本信息不匹配')); await click('重新校验'); await reply(detail)
@@ -169,41 +158,50 @@ async function test() {
   assert(!byLabel('选择文件 src/main.txt')); assert(byLabel('选择文件 lib/main.txt'))
   await click('目录 src'); assert(byLabel('选择文件 __proto__/子目录/文件.txt'))
   await click('选择文件 lib/main.txt'); assert.equal(button('选择文件 lib/main.txt')['aria-current'], 'true')
-  assert.equal(prompts.length, 0)
-  await authorize('预览文件', null); await authorize('下载 ZIP', null); await authorize('预览文件', '   ')
-  await authorize('预览文件', ' fixture-1 ')
+  assert(!requests.some(r => r.method === 'POST'), 'no automatic preview')
+  await post('预览文件')
   assert.equal(last().url, base + '/preview'); assert.equal(last().headers['Content-Type'], 'application/json')
   assert.deepEqual(JSON.parse(last().body), { path: files[1].path })
   const markup = '<b>not HTML</b>\n<script>untrusted</script>'
   await reply({ path: files[1].path, content: markup })
   assert.equal(byLabel('文件内容').text, markup); assert(!all(root).some(n => 'innerHTML' in n.props))
-  await authorize('预览文件', 'fixture-2'); await reply({ detail: '操作密钥无效' }, 401)
-  assert(text().includes('操作密钥无效')); assert(!byLabel('文件内容'))
-  await authorize('预览文件', 'fixture-3'); await reply({ detail: 'fixture-3' }, 403)
-  assert(!text().includes('fixture-3'))
-  await authorize('预览文件', 'fixture-4'); await reply({ path: files[0].path, content: 'wrong-file' })
+  for (const status of [401, 403]) {
+    await post('预览文件'); await reply({ detail: 'do-not-echo' }, status)
+    assert(text().includes(`请求被拒绝（HTTP${status}）`)); assert(!text().includes('do-not-echo'))
+    assert(!byLabel('文件内容'))
+  }
+  await post('预览文件'); await reply({ path: files[0].path, content: 'wrong-file' })
   assert(!text().includes('wrong-file')); assert(text().includes('预览文件不匹配'))
-  await authorize('预览文件', 'fixture-5'); const slowPreview = last()
+  const cancelled = await post('预览文件')
+  const count = requests.length
+  button('正在预览…').onClick(); button('下载 ZIP').onClick(); await flush()
+  assert.equal(requests.length, count)
+  await click('交付报告'); assert(cancelled.signal.aborted)
+  await reply({ path: files[1].path, content: 'cancelled' }, 200, cancelled)
+  await click('文件清单'); assert(!byLabel('文件内容'))
+  const slowPreview = await post('预览文件')
   await click('选择文件 src/main.txt'); assert(slowPreview.signal.aborted)
   await reply({ path: files[1].path, content: 'late-file' }); assert(!text().includes('late-file'))
-  await authorize('预览文件', 'fixture-6'); await reply({ path: files[0].path, content: '' })
+  await post('预览文件'); await reply({ path: files[0].path, content: '' })
   assert(text().includes('空文件'))
   const zip = new Blob(['fixture'], { type: 'application/zip' })
-  await authorize('下载 ZIP', 'fixture-7'); assert.equal(last().url, base + '/download'); assert.equal(last().body, undefined)
-  assert.deepEqual(Object.keys(last().headers), ['X-AI-Studio-Key']); await reply(zip)
+  await post('下载 ZIP'); assert.equal(last().url, base + '/download'); assert.equal(last().body, undefined)
+  assert.equal(last().headers, undefined); await reply(zip)
   assert.deepEqual(urls, [zip]); assert.equal(attached, null); assert.equal(downloads[0][0], 'blob:fixture-1')
   assert.match(downloads[0][1], /^[\w.-]+\.zip$/); deferred.splice(0).forEach(fn => fn())
   assert.deepEqual(revoked, ['blob:fixture-1'])
-  await authorize('下载 ZIP', 'fixture-8'); await reply(new Blob(['text'], { type: 'text/plain' }))
+  await post('下载 ZIP'); await reply(new Blob(['text'], { type: 'text/plain' }))
   assert.equal(urls.length, 1); assert(text().includes('未收到有效的ZIP'))
-  await authorize('下载 ZIP', 'fixture-9'); await reply({ detail: '交付已变化' }, 409)
+  await post('下载 ZIP'); await reply({ detail: '交付已变化' }, 409)
   assert(text().includes('交付已变化')); assert(button('下载 ZIP').disabled && button('预览文件').disabled)
   await click('重新校验'); await reply(detail)
-  const pendingPrompt = await ask('下载 ZIP'); await open(other)
-  const count = requests.length; pendingPrompt.resolve({ value: 'late-key' }); await flush()
-  assert.equal(requests.length, count); assert.equal(last().url, '/api/deliveries/other/v1%2F%3F%23')
+  const revalidated = await post('下载 ZIP')
+  await click('重新校验'); assert(revalidated.signal.aborted)
+  await reply(zip, 200, revalidated); assert.equal(downloads.length, 1)
+  await reply(detail); await open(other)
+  assert.equal(last().url, '/api/deliveries/other/v1%2F%3F%23')
   await reply({ ...detail, ...other, integrity: 'verified' }); assert.equal(nodes('option').length, 1)
-  await authorize('下载 ZIP', 'fixture-10'); const slowDownload = last()
+  await post('下载 ZIP'); const slowDownload = last()
   await open(newest); assert(slowDownload.signal.aborted); await reply(zip, 200, slowDownload)
   assert.equal(downloads.length, 1)
   for (const state of ['unchecked', 'invalid', 'missing']) {
@@ -214,8 +212,15 @@ async function test() {
   for (const r of requests) {
     assert.equal(r.credentials, 'omit'); assert.equal(r.redirect, 'error'); assert.equal(r.cache, 'no-store')
     if (r.method === 'GET') { assert.equal(r.headers, undefined); assert.equal(r.body, undefined) }
-    else { assert.match(r.url, /\/(preview|download)$/); assert(r.headers['X-AI-Studio-Key']) }
+    else {
+      assert.equal(r.method, 'POST'); assert.match(r.url, /\/(preview|download)$/)
+      if (r.url.endsWith('/preview')) {
+        assert.deepEqual(r.headers, { 'Content-Type': 'application/json' })
+        const body = JSON.parse(r.body)
+        assert.deepEqual(Object.keys(body), ['path']); assert(files.some(f => f.path === body.path))
+      } else { assert.equal(r.headers, undefined); assert.equal(r.body, undefined) }
+    }
   }
-  console.log('Deliveries: compiled SFCs, overview, search, history, reports, file tree, authorization, text/ZIP, races and cleanup OK')
+  console.log('Deliveries: compiled SFCs, overview, search, history, reports, file tree, credential-free text/ZIP, races and cleanup OK')
 }
 test().catch(err => { console.error(err); process.exitCode = 1 })

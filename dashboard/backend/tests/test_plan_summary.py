@@ -25,7 +25,7 @@ class PlanSummaryTest(unittest.IsolatedAsyncioTestCase):
         self.base = Path(self.enterContext(TemporaryDirectory()))
         self.store = job_store.JobStore(self.base / 'jobs.db')
         route = Path(__file__).resolve().parents[1] / 'api/jobs.py'
-        security = SimpleNamespace(require_control=lambda: None)
+        security = SimpleNamespace(require_control=lambda: None, require_local=lambda: None)
         with patch.dict(sys.modules, {'dashboard.backend.security': security}), \
                 patch.object(job_store, 'JobStore', return_value=self.store):
             router = runpy.run_path(str(route))['router']
@@ -95,6 +95,10 @@ class PlanSummaryTest(unittest.IsolatedAsyncioTestCase):
         designs.preview(self.store, self.ident, 2)
         designs.decide(self.store, self.ident, 2, sha)
         self.assertEqual((await self.read())['design_stage'], 'completed')
+        waiting = await self.read()
+        self.assertEqual(waiting['status'], 'awaiting_start')
+        self.assertIsNone(self.store.claim_next())
+        self.assertTrue(self.store.start(self.ident, waiting['updated_at']))
         self.store.claim_next()
         self.store.attach_project(self.ident, self.ident)
         self.store.finish(self.ident, False, error='private failure')

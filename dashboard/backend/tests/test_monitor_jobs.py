@@ -34,7 +34,7 @@ class MonitorJobsTest(unittest.TestCase):
                   for i, status, project, error in rows])
 
     def test_recent_and_unfinished_once(self):
-        old = ['queued', 'planning', 'awaiting_approval', 'approved', 'design_queued',
+        old = ['queued', 'planning', 'awaiting_approval', 'awaiting_start', 'approved', 'design_queued',
                'designing', 'awaiting_design', 'developing', 'building', 'testing',
                'repairing', 'verifying', 'delivering', 'pause_requested', 'paused',
                'cancel_requested']
@@ -83,6 +83,8 @@ class MonitorJobsTest(unittest.TestCase):
         self.assertEqual(approved['status'], 'awaiting_approval')
         self.assertIsNone(approved['failure_kind'])
         self.assertTrue(self.store.approve(job['id']))
+        self.assertIsNone(self.store.claim_next())
+        self.assertTrue(self.store.start(job['id'], self.store.get(job['id'])['updated_at']))
         self.store.claim_next()
         self.store.finish(job['id'], success=False, error=TIMEOUT)
         row, = self.store.list_for_monitor()
@@ -101,7 +103,7 @@ class MonitorJobsTest(unittest.TestCase):
         self.insert([(1, 'failed', None, TIMEOUT)])
         # The route normally constructs a store and imports control-key initialization.
         route = Path(__file__).resolve().parents[1] / 'api/jobs.py'
-        security = SimpleNamespace(require_control=lambda: None)
+        security = SimpleNamespace(require_control=lambda: None, require_local=lambda: None)
         with patch.dict(sys.modules, {'dashboard.backend.security': security}), \
                 patch.object(job_store, 'JobStore', return_value=self.store):
             router = runpy.run_path(str(route))['router']

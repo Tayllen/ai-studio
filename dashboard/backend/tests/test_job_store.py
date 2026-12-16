@@ -50,6 +50,8 @@ with TemporaryDirectory() as directory:
     assert store.approve(first["id"])
 
     assert not store.approve(first["id"])
+    assert store.get(first["id"])["status"] == "awaiting_start"
+    assert store.start(first["id"], store.get(first["id"])["updated_at"])
 
     print("[PASS] 审批及重复审批保护")
 
@@ -63,6 +65,8 @@ with TemporaryDirectory() as directory:
     store.finish(first["id"], success=False)
     assert store.get(first["id"])["status"] == "paused"
     assert store.resume(first["id"])
+    assert store.get(first["id"])["status"] == "awaiting_start"
+    assert store.start(first["id"], store.get(first["id"])["updated_at"])
     assert store.claim_next()["id"] == first["id"]
     store.set_stage(first["id"], "delivering")
     assert not store.cancel(first["id"])

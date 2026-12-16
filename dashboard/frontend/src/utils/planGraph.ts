@@ -65,7 +65,7 @@ export function workspaceTasks(tasks: Task[], samples: Task[]): Task[] {
 }
 
 export function mergedTasks(status: string | undefined, summary: PlanSummary | null, live: Task[] | null, attached: boolean): Task[] {
-  const beforeDevelopment = status === 'awaiting_approval' || (status === 'approved' && !attached) ||
+  const beforeDevelopment = status === 'awaiting_approval' || (['awaiting_start', 'approved'].includes(status ?? '') && !attached) ||
     (summary?.design_stage != null && summary.design_stage !== 'completed')
   const remaining = new Map((live || []).map(task => [task.id, task]))
   const result: Task[] = []
@@ -82,7 +82,7 @@ export function mergedTasks(status: string | undefined, summary: PlanSummary | n
   result.push(...remaining.values())
   if (!status) return result
   const inactive = ['failed', 'interrupted', 'cancelled', 'completed'].includes(status)
-  if (!inactive && !['approved', 'paused', 'pause_requested', 'cancel_requested'].includes(status)) return result
+  if (!inactive && !['awaiting_start', 'approved', 'paused', 'pause_requested', 'cancel_requested'].includes(status)) return result
   return result.map(task => task.status === 'running'
     ? { ...task, status: inactive ? 'stopped' : status, elapsed_ms: undefined, wait_ms: undefined }
     : task)

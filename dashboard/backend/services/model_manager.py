@@ -43,6 +43,7 @@ ACTIVE_STATES = {
     "designing",
     "awaiting_design",
     "awaiting_approval",
+    "awaiting_start",
     "approved",
     "developing",
     "pause_requested",

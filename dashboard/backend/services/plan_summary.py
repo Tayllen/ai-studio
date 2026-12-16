@@ -18,7 +18,7 @@ _SCOPES = {
     **{'frontend_' + name: 'frontend/' + name + '/' for name in ('web', 'admin', 'app', 'h5')},
 }
 _DESIGN = {'design_queued', 'designing', 'awaiting_design'}
-_DEVELOPMENT = {'approved', 'developing', 'building', 'testing', 'repairing', 'verifying',
+_DEVELOPMENT = {'awaiting_start', 'approved', 'developing', 'building', 'testing', 'repairing', 'verifying',
                 'delivering', 'paused', 'pause_requested', 'completed'}
 _SHARED = {'failed', 'interrupted', 'cancel_requested', 'cancelled'}
 
@@ -87,7 +87,7 @@ def _design_stage(db, job_id, status, plan):
     requirement = db.execute('''SELECT requirement FROM jobs WHERE id=?
                                 AND length(CAST(requirement AS BLOB)) <= 120000''', (job_id,)).fetchone()
     _require(requirement and isinstance(requirement[0], str) and
-             designs._source(job_id, requirement[0], plan) == review['source_sha256'])
+             designs.source_digest(job_id, requirement[0], plan) == review['source_sha256'])
     if latest:
         _require(type(latest['version']) is int and latest['version'] > 0 and
                  _SHA.fullmatch(_text(latest['sha256'], 64)))

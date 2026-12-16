@@ -94,7 +94,7 @@ test('Job ID in Projects, Agent center and Workflow before and after the workspa
     const data = { url:r.url(), headers:r.headers(), method:r.method(), body:r.postData() }
     const auth = data.headers['x-ai-studio-key']
     if (u.origin === origin && !data.url.includes(key) && !data.body?.includes(key)) {
-      if (data.method === 'POST' && path === '/api/jobs' && auth === key) {
+      if (data.method === 'POST' && path === '/api/jobs' && auth === undefined) {
         const body = JSON.parse(data.body)
         if (body.title !== title || body.requirement !== 'private-fixture') errors.push('incorrect submission')
         jobs = [job]; posts.push(path)
@@ -210,8 +210,7 @@ test('Job ID in Projects, Agent center and Workflow before and after the workspa
     await dialog.locator('textarea').fill('private-fixture')
     holdList = Promise.withResolvers()
     await button(dialog,'提交开发需求').click()
-    await page.locator('.el-message-box:visible input[type=password]').fill(key)
-    await button(page,'确认').click()
+    assert.equal(await page.locator('input[type=password]:visible').count(),0)
     await page.locator('.el-table').getByText(title).waitFor()
     await other.waitForFunction(() => window.notices.length)
     assert.deepEqual(await other.evaluate(() => window.notices), ['refresh'])
@@ -420,6 +419,9 @@ test('Job ID in Projects, Agent center and Workflow before and after the workspa
     await design.click(); await page.getByTestId('design-detail').getByText(/设计失败/).waitFor()
     await shot('workflow-design-failed')
     await update('awaiting_design',{},'awaiting_design'); await stage(page,'待确认原型'); await checkSaved('awaiting_design')
+    await update('awaiting_start',{},'completed'); await stage(page,'待启动开发'); await checkSaved('completed')
+    assert.deepEqual(detailCalls,[])
+    assert.equal(await page.locator('.vue-flow__edge.animated').count(),0)
     await update('approved',{},'completed'); await stage(page,'等待开发'); await checkSaved('completed')
     await update('developing',{project_id:id}); await stage(page,'开发中')
     assert.deepEqual(detailCalls,[])
@@ -471,6 +473,9 @@ test('Job ID in Projects, Agent center and Workflow before and after the workspa
     assert.equal(await page.locator('.vue-flow__edge.animated').count(),0)
     await nav(page,'Agent 中心'); await statusIs('manager','已完成')
     await page.locator('.agent-card').filter({hasText:'后端工程师'}).getByText('已暂停',{exact:true}).waitFor()
+    assert.equal(await page.locator('.agent-card').getByText('运行中',{exact:true}).count(),0)
+    await update('awaiting_start'); await statusIs('backend','待启动开发')
+    assert.equal(await card('backend').locator('[data-count=completed]').innerText(),'1')
     assert.equal(await page.locator('.agent-card').getByText('运行中',{exact:true}).count(),0)
     await update('approved'); await statusIs('backend','等待开发')
     assert.equal(await card('backend').locator('[data-count=completed]').innerText(),'1')

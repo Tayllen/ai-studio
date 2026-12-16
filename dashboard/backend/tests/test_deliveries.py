@@ -158,12 +158,15 @@ class Deliveries(unittest.IsolatedAsyncioTestCase):
     async def test_auth_origin_host_and_method(self):
         for suffix in ('/preview', '/download'):
             route = self.base + suffix
-            for headers, status in (({}, 401), ({'X-AI-Studio-Key': 'wrong'}, 401),
+            for headers, status in (({'Origin':''}, 403), ({'Origin':'null'}, 403),
                                     ({**self.headers, 'Origin': 'https://other.invalid'}, 403),
                                     ({**self.headers, 'Host': 'other.invalid'}, 403)):
                 response = await self.client.post(route, headers=headers, json=dict(path='source/app.py'))
                 self.assertEqual(response.status_code, status)
             self.assertEqual((await self.client.get(route, headers=self.headers)).status_code, 405)
+            for headers in ({}, {'X-AI-Studio-Key': 'wrong'}):
+                response = await self.client.post(route, headers=headers, json=dict(path='source/app.py'))
+                self.assertEqual(response.status_code, 200)
 
     async def test_text_preview_and_exact_zip(self):
         self.record()

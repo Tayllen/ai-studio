@@ -80,7 +80,7 @@ const compact = computed(() => phases.value.length === 1 && !tasks.value.length)
 const canvasKey = computed(() => !!(phases.value.length || project.value?.ready))
 
 const stages: Record<string, string> = {
-  approved: '等待开发', completed: '已完成', failed: '失败', pause_requested: '正在暂停', cancel_requested: '正在取消',
+  awaiting_start: '待启动开发', approved: '等待开发', completed: '已完成', failed: '失败', pause_requested: '正在暂停', cancel_requested: '正在取消',
   running: '运行中', developing: '开发中', verifying: '验收中', building: '构建中', testing: '测试中',
   repairing: '修复中', delivering: '交付中', delivered: '已交付', paused: '已暂停', cancelled: '已取消',
   interrupted: '已中断', integrity_failed: '完整性检查失败', environment_unavailable: '环境未就绪',

@@ -25,7 +25,7 @@ export const roleNames: Record<string, string> = {
 }
 
 export const stateNames: Record<string, string> = {
-  planned: '待执行', approved: '等待开发', unknown: '执行状态未知', paused: '已暂停', stopped: '已停止',
+  planned: '待执行', awaiting_start: '待启动开发', approved: '等待开发', unknown: '执行状态未知', paused: '已暂停', stopped: '已停止',
   pause_requested: '正在暂停', cancel_requested: '正在取消',
   pending: '等待执行',
   running: '执行中',

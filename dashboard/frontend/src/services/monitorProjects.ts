@@ -43,7 +43,7 @@ export interface MonitorProject extends Workspace {
 const stages: Record<string, string> = {
   queued: '排队中', planning: '规划中', awaiting_approval: '待审批',
   design_queued: '设计排队中', designing: '设计中', awaiting_design: '待确认原型',
-  approved: '等待开发', developing: '开发中', building: '构建中', testing: '测试中',
+  awaiting_start: '待启动开发', approved: '等待开发', developing: '开发中', building: '构建中', testing: '测试中',
   verifying: '验收中', repairing: '修复中', delivering: '交付中', completed: '已完成',
   pause_requested: '正在暂停', paused: '已暂停', cancel_requested: '正在取消',
   cancelled: '已取消', failed: '失败', interrupted: '已中断'

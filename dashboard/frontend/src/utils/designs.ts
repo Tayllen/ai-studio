@@ -21,13 +21,11 @@ export interface Preview {
 }
 export type Action = 'preview' | 'approve' | 'revise' | 'snapshot'
 
+export const startHint = '请到「开发任务」点击「启动开发」。'
 const confirmations = {
-  preview: '加载此版本的交互原型。',
-  approve: '确认后将开始开发。请核对版本和页面，未提交的改稿意见不会应用。',
-  revise: '提交改稿会再次调用模型。新版本须重新确认后才会开始开发。',
-  snapshot: '按所选首屏和设备宽度生成 PNG 效果图。'
+  approve: `确认后设计将只读，未提交的改稿意见不会应用。确认设计不会自动开始开发。${startHint}`,
+  revise: '提交改稿会再次调用模型生成新版本。新版本需要重新预览和确认。'
 }
-const titles = { preview: '授权预览', approve: '确认设计并开始开发', revise: '确认提交改稿', snapshot: '导出效果图 PNG' }
 
 export class DesignError extends Error {
   status: number
@@ -54,31 +52,31 @@ export async function listDesigns(signal: AbortSignal): Promise<DesignJob[]> {
   return jobs
 }
 
-// A prompt authorizes one POST only. Neither navigation nor polling can supply a key.
+// Only state changes require confirmation. Never attach credentials to design requests.
 export async function designPost(job: DesignJob, revision: Revision, action: Action,
   body: Record<string, string | number>, signal: AbortSignal) {
-  let key: string
-  try {
-    const input = await ElMessageBox.prompt(
-      `${job.title} · V${revision.version}。${confirmations[action]}请输入 AI Studio 操作密钥。`,
-      titles[action], {
-        inputType: 'password', inputValue: '', confirmButtonText: '确认', cancelButtonText: '取消',
-        inputValidator: (v: string) => !!v?.trim() || '请输入操作密钥'
-      })
-    key = input.value.trim()
-  } catch {
-    return null
+  if (signal.aborted) return null
+  if (action === 'approve' || action === 'revise') {
+    try {
+      await ElMessageBox.confirm(`${job.title} · V${revision.version}。${confirmations[action]}`,
+        action === 'approve' ? '确认设计' : '确认提交改稿', {
+          type: 'warning', confirmButtonText: '确认', cancelButtonText: '取消'
+        })
+    } catch {
+      return null
+    }
+    // Selection or version may have changed while the dialog was open.
+    if (signal.aborted) return null
   }
-  if (!key || signal.aborted) return null
   const response = await fetch(`/api/designs/${encodeURIComponent(job.id)}/${action}`, {
     method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
-    headers: { 'Content-Type': 'application/json', 'X-AI-Studio-Key': key },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(60000)])
   })
   if (!response.ok) {
     const status = response.status
     if (status === 503 && action === 'snapshot') throw new DesignError('服务器暂无可用浏览器，无法导出 PNG。可先下载 HTML 原型。', status)
-    if (status === 401 || status === 403) throw new DesignError('操作密钥无效或无权执行此操作。', status)
+    if (status === 401 || status === 403) throw new DesignError('当前请求被拒绝，请刷新任务状态后重试。', status)
     if ([404, 409, 410, 412].includes(status)) throw new DesignError('设计版本或任务状态已改变，请刷新后重新预览。', status)
     throw new DesignError(`操作未完成（HTTP ${status}），请核对内容后重试。`, status)
   }

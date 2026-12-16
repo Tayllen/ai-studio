@@ -13,7 +13,8 @@ const notes: Record<string, string> = {
   design_queued: '方案已通过，等待设计师生成原型。',
   designing: '设计师正在生成原型，完成后可在「设计中心」预览。',
   awaiting_design: '请在「设计中心」预览原型，确认或提出修改意见。',
-  approved: '审批已通过，等待开始开发。',
+  awaiting_start: '请在「开发任务」点击「启动开发」并输入操作密钥。未授权前不会执行开发任务。',
+  approved: '已授权启动，正在等待 Worker 领取任务。',
   cancel_requested: '已收到取消请求，等待当前操作安全结束。',
   pause_requested: '已收到暂停请求，等待当前操作安全结束。',
   paused: '任务已暂停，可在「开发任务」中继续。',
@@ -67,6 +68,7 @@ const steps = computed(() => {
     { name: '方案审批', current: state === 'awaiting_approval' },
     ...(design ? [{ name: '原型设计', current: ['design_queued', 'designing'].includes(state) || props.designStage === 'failed' },
       { name: '原型确认', current: state === 'awaiting_design' }] : []),
+    { name: '授权启动', current: state === 'awaiting_start' },
     { name: '开发', current: ['approved', 'developing'].includes(state) }
   ]
   return items.some(item => item.current) ? items : []

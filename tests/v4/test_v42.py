@@ -57,6 +57,8 @@ class IntegrationTests(unittest.TestCase):
         self.jobs.claim_next()
         self.jobs.save_plan(job['id'], PLAN)
         self.assertTrue(self.jobs.approve(job['id']))
+        self.assertIsNone(self.jobs.claim_next())
+        self.assertTrue(self.jobs.start(job['id'], self.jobs.get(job['id'])['updated_at']))
         return self.jobs.claim_next()
 
     def worker(self, job):
@@ -133,6 +135,8 @@ class IntegrationTests(unittest.TestCase):
                 for row in db.execute('SELECT * FROM ' + table):
                     self.assertNotIn('private-', repr(tuple(row)))
         self.assertTrue(self.jobs.resume(ident))
+        self.assertIsNone(self.jobs.claim_next())
+        self.assertTrue(self.jobs.start(ident, self.jobs.get(ident)['updated_at']))
         self.assertFalse(self.jobs.resume(ident))
         _, resumed = self.worker(self.jobs.claim_next())
         self.assertTrue(resumed['success'])
@@ -174,6 +178,8 @@ class IntegrationTests(unittest.TestCase):
         worker.process_job(job)
         self.assertEqual(self.jobs.get(job['id'])['status'], 'paused')
         self.assertTrue(self.jobs.resume(job['id']))
+        self.assertIsNone(self.jobs.claim_next())
+        self.assertTrue(self.jobs.start(job['id'], self.jobs.get(job['id'])['updated_at']))
         worker.process_job(self.jobs.claim_next())
         self.assertEqual(self.jobs.get(job['id'])['status'], 'completed')
         self.assertEqual(self.invoke.call_count, 2)
@@ -209,6 +215,8 @@ class IntegrationTests(unittest.TestCase):
         self.jobs.recover_interrupted()
         self.assertEqual(self.jobs.get(job['id'])['status'], 'paused')
         self.assertTrue(self.jobs.resume(job['id']))
+        self.assertIsNone(self.jobs.claim_next())
+        self.assertTrue(self.jobs.start(job['id'], self.jobs.get(job['id'])['updated_at']))
         self.jobs.claim_next()
         self.jobs.set_stage(job['id'], 'delivering')
         self.assertFalse(self.jobs.cancel(job['id']))

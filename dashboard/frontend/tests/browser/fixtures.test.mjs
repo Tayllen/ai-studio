@@ -5,7 +5,8 @@ import { assets, origin, release, file, reply, preview, zip, qualityURL } from '
 
 const key = randomUUID()
 const get = path => ({ method: 'GET', url: origin + path, headers: {} })
-const post = { ...get(`${release}/preview`), method: 'POST', headers: { 'x-ai-studio-key': key }, body: JSON.stringify({ path: file }) }
+const post = { ...get(`${release}/preview`), method: 'POST', body: JSON.stringify({ path: file }) }
+const download = { ...get(`${release}/download`), method: 'POST' }
 
 test('fresh in-memory Vite HTML, JS and CSS resolve without a server', async () => {
   const files = await assets()
@@ -15,22 +16,32 @@ test('fresh in-memory Vite HTML, JS and CSS resolve without a server', async () 
   for (const path of refs) assert.ok(reply(files, key, get(path))?.body.length, path)
 })
 
-test('no network fallback, production host, mutating API, missing key or key in URL/body', () => {
+test('no network fallback, production host, management writes or credentials on any request', () => {
   const reject = req => assert.equal(reply(new Map(), key, req), null)
   reject({ ...get('/'), url: 'http://127.0.0.1:7979/api/health' })
   reject({ ...get('/'), url: 'https://outside.invalid/api/system' })
   reject(get('/api/unknown'))
   reject({ ...post, url: origin + '/api/models/update' })
-  reject({ ...post, headers: {} })
+  reject({ ...post, url: origin + '/api/settings/save' })
+  for (const name of ['X-AI-Studio-Key', 'x-ai-studio-key', 'Authorization', 'Cookie']) {
+    for (const request of [post, download, get('/api/projects')]) {
+      reject({ ...request, headers: { [name]: key } })
+      reject({ ...request, headers: { [name]: '' } })
+    }
+  }
   reject({ ...post, url: post.url + '?' + key })
   reject({ ...post, body: JSON.stringify({ key }) })
-  reject({ ...get('/api/projects'), headers: post.headers })
+  reject({ ...download, body: '{}' })
+  reject({ ...download, url: download.url + '?extra=1' })
+  reject({ ...post, body: JSON.stringify({ path: file, extra: true }) })
+  reject({ ...post, body: JSON.stringify({ path: '../example.txt' }) })
+  reject({ ...post, method: 'GET' })
   reject({ ...post, url: origin + '/api/deliveries/browser/modified/preview' })
 })
 
 test('preview and ZIP respond only to the expected synthetic release and request', () => {
   assert.equal(reply(new Map(), key, post).json.content, preview)
-  assert.deepEqual(reply(new Map(), key, { ...post, url: origin + release + '/download', body: null }).body, zip)
+  assert.deepEqual(reply(new Map(), key, download).body, zip)
 })
 
 test('quality detail only permits the selected offline report', () => {

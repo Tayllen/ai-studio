@@ -13,7 +13,7 @@ import { assets, origin, reply } from './fixtures.mjs'
 const root = fileURLToPath(new URL('../../../../', import.meta.url))
 const button = (page, name) => page.getByRole('button', { name, exact: true })
 
-test('Designer JSON → rendered API → sandboxed Vue comparison → approval, without live services', { timeout: 90000 }, async t => {
+test('Designer JSON → rendered API → sandboxed Vue comparison → keyless confirmation → explicit authorized start, without live services', { timeout: 90000 }, async t => {
   const files = await assets()
   const base = fileURLToPath(new URL('../../test-results/', import.meta.url))
   await mkdir(base, { recursive:true, mode:0o700 })
@@ -32,17 +32,26 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
   const context = await designContext(browser, files, { viewport:{width:1640,height:1400},
     acceptDownloads:true, reducedMotion:'reduce' })
   context.setDefaultTimeout(8000)
-  const errors = []
+  const errors = [], writes = []
   await context.routeWebSocket('**/*', async ws => { errors.push('unexpected WebSocket'); await ws.close() })
   await context.route('**/*', async route => {
     const req = route.request()
     const { origin: host, pathname: path } = new URL(req.url())
     const method = req.method(), headers = req.headers(), body = req.postData()
     const monitoring = method === 'GET' && !headers['x-ai-studio-key'] &&
-      (req.url() === origin + '/api/jobs?monitor=true' || /^\/api\/jobs\/job_[a-f0-9]{16}\/plan-summary$/.test(path))
-    if (host === origin && (path.startsWith('/api/designs') || monitoring) && !body?.includes(key) && !req.url().includes(key)) {
+      (req.url() === origin + '/api/jobs' || req.url() === origin + '/api/jobs?monitor=true' || /^\/api\/jobs\/job_[a-f0-9]{16}\/plan-summary$/.test(path))
+    const start = method === 'POST' && /^\/api\/jobs\/job_[a-f0-9]{16}\/start$/.test(path)
+    if (start ? headers['x-ai-studio-key'] !== key : headers['x-ai-studio-key'] !== undefined) {
+      errors.push('wrong credential scope'); return route.abort()
+    }
+    if (host === origin && (path.startsWith('/api/designs') || monitoring || start) && !body?.includes(key) && !req.url().includes(key)) {
       const next = serial.then(async () => {
-        const safeHeaders = method === 'POST' ? { 'Content-Type':'application/json', 'X-AI-Studio-Key': headers['x-ai-studio-key'] } : {}
+        const safeHeaders = method === 'POST' ? { 'Content-Type':'application/json', Origin:'http://127.0.0.1:7979' } : {}
+        if (method === 'POST') writes.push(path.split('/').at(-1))
+        if (start) {
+          assert.deepEqual(Object.keys(JSON.parse(body)), ['updated_at'])
+          safeHeaders['X-AI-Studio-Key'] = headers['x-ai-studio-key']
+        }
         bridge.stdin.write(JSON.stringify({ path:path + new URL(req.url()).search, method, headers:safeHeaders, body }) + '\n')
         const row = await lines.next()
         if (row.done) throw Error('Design fixture closed unexpectedly')
@@ -60,13 +69,13 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
   const page = await context.newPage()
   page.on('pageerror', error => errors.push([error.name,error.message,error.stack].join(' ').replaceAll(key,'[redacted]').slice(0,800)))
   page.on('console', msg => { if (msg.type() === 'error') errors.push('console error') })
-  async function authorize(name) {
-    await button(page, name).click()
-    const field = page.locator('.el-message-box:visible input[type=password]')
-    assert.equal(await field.inputValue(), '')
-    await field.fill(key)
-    await button(page,'确认').click()
-    await field.waitFor({state:'hidden'})
+  async function confirmWithoutKey(name) {
+    await button(page,name).click()
+    const box = page.locator('.el-message-box:visible')
+    await box.waitFor()
+    assert.equal(await box.locator('input[type=password]').count(),0)
+    await button(box,'确认').click()
+    await box.waitFor({state:'hidden'})
   }
   async function screenshot(name) {
     await page.evaluate(() => window.scrollTo(0,0))
@@ -86,7 +95,7 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
   await page.goto(origin)
   await verifyPlan('awaiting_design','待确认原型')
   await page.locator('.sidebar .nav').getByText('设计中心',{exact:true}).click()
-  await authorize('授权预览')
+  await button(page,'预览原型').click()
   const frame = page.frameLocator('iframe').first()
   const prototype = page.locator('iframe').first()
   assert.equal(await prototype.getAttribute('sandbox'), '')
@@ -94,13 +103,13 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
   await frame.getByText('返回书店').waitFor()
   assert.equal(page.url(), origin + '/')
   await page.getByLabel('改稿意见').fill('首页改用松绿色和杏色，加强荐读按钮。')
-  await authorize('提交改稿')
+  await confirmWithoutKey('提交改稿')
   await page.getByText('主版本 · V2', {exact:true}).waitFor()
-  await authorize('授权预览')
+  await button(page,'预览原型').click()
   await page.getByLabel('手机 390').click()
   await frame.getByText('阅读本周推荐',{exact:false}).waitFor()
   await page.getByRole('combobox',{name:'对比版本',exact:true}).selectOption('1')
-  await authorize('加载对比')
+  await button(page,'加载对比').click()
   await page.frameLocator('iframe').last().getByText('查看书目',{exact:false}).waitFor()
   assert.equal(await page.locator('iframe').count(),2)
   await screenshot('compare')
@@ -118,16 +127,18 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
   await separate.close()
   for (const [device,width,height] of [['手机',390,844],['平板',768,1024],['桌面',1280,800]]) {
     await page.getByLabel(`${device} ${width}`).click()
-    const [png] = await Promise.all([page.waitForEvent('download'),authorize('导出 PNG')])
+    const [png] = await Promise.all([page.waitForEvent('download'),button(page,'导出 PNG').click()])
     const raw = await readFile(await png.path())
     assert.deepEqual([raw.readUInt32BE(16), raw.readUInt32BE(20)], [width,height])
     await png.saveAs(`${dir}/view-${width}.png`)
   }
   await screenshot('desktop')
-  await authorize('确认并开始开发')
-  await page.getByText(/已确认 V2，所有设计版本只读/).waitFor()
+  await confirmWithoutKey('确认设计')
+  await page.locator('.design-center').getByText('待启动开发',{exact:true}).first().waitFor()
+  assert.equal(writes.includes('start'),false)
+  assert.equal(await page.locator('input[type=password]:visible').count(),0)
   assert.equal(await button(page,'提交改稿').count(),0)
-  await authorize('授权预览')
+  await button(page,'预览原型').click()
   await button(page,'对照成品截图').waitFor()
   const picker = page.getByLabel('选择成品截图')
   await picker.setInputFiles({ name:'invalid.png', mimeType:'image/png', buffer:Buffer.from('not-a-png') })
@@ -137,6 +148,28 @@ test('Designer JSON → rendered API → sandboxed Vue comparison → approval, 
   await screenshot('implementation-compare')
   await button(page,'移除截图').click()
   assert.equal(await page.getByRole('img',{ name:'本机成品截图' }).count(),0)
-  await verifyPlan('completed','等待开发')
+  await verifyPlan('completed','待启动开发')
+  await page.locator('.sidebar .nav').getByText('开发任务',{exact:true}).click()
+  const row = page.locator('.el-table__row').filter({hasText:'拾光书店'})
+  await row.getByText('待启动开发',{exact:true}).waitFor()
+  await screenshot('awaiting-start')
+  assert.equal(writes.filter(name=>name==='approve').length,1)
+  assert.equal(writes.includes('start'),false)
+  const prompt = page.locator('.el-message-box:visible')
+  const field = prompt.locator('input[type=password]')
+  await button(row,'启动开发').click()
+  await field.waitFor()
+  assert.match(await prompt.innerText(),/拾光书店.*job_[0-9a-f]{16}/)
+  assert.equal(await field.inputValue(),'')
+  await field.fill('discard')
+  await button(prompt,'取消').click();await prompt.waitFor({state:'hidden'})
+  assert.equal(writes.includes('start'),false)
+  await button(row,'启动开发').click();await field.waitFor()
+  assert.equal(await field.inputValue(),'')
+  await field.fill(key)
+  await button(prompt,'启动开发').click()
+  await row.getByText(/已授权.*排队中|正在开发/).waitFor()
+  assert.equal(writes.filter(name=>name==='start').length,1)
+  assert.equal(await page.evaluate(k=>JSON.stringify([localStorage,sessionStorage]).includes(k),key),false)
   assert.deepEqual(errors, [])
 })

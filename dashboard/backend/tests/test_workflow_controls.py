@@ -39,15 +39,26 @@ class DashboardControls(unittest.IsolatedAsyncioTestCase):
         self.store.save_plan(self.ident, {'tasks': []})
 
     async def test_auth_and_state_transitions(self):
-        for action in ('pause', 'resume', 'cancel'):
-            self.assertEqual((await self.client.post(self.route + '/' + action)).status_code, 401)
+        for action in ('pause', 'resume', 'cancel', 'approve', 'retry'):
+            self.assertEqual((await self.client.post(self.route + '/' + action,
+                             headers={'Origin':'https://outside.invalid'})).status_code, 403)
         async def post(action):
-            return await self.client.post(self.route + '/' + action, headers=self.headers)
+            return await self.client.post(self.route + '/' + action)
+        async def start():
+            stamp = self.store.get(self.ident)['updated_at']
+            self.assertIsNone(self.store.claim_next())
+            for headers in ({}, {'X-AI-Studio-Key': 'wrong'}):
+                response = await self.client.post(self.route + '/start', headers=headers, json={'updated_at': stamp})
+                self.assertEqual(response.status_code, 401)
+            result = await self.client.post(self.route + '/start', headers=self.headers, json={'updated_at': stamp})
+            self.assertEqual(result.json()['status'], 'approved')
         self.assertEqual((await post('pause')).status_code, 409)
         self.assertEqual((await post('resume')).status_code, 409)
-        self.assertEqual((await post('approve')).status_code, 200)
+        self.assertEqual((await post('approve')).json()['status'], 'awaiting_start')
+        await start()
         self.assertEqual((await post('pause')).json()['status'], 'paused')
-        self.assertEqual((await post('resume')).json()['status'], 'approved')
+        self.assertEqual((await post('resume')).json()['status'], 'awaiting_start')
+        await start()
         self.store.claim_next()
         self.store.set_stage(self.ident, 'building')
         self.assertEqual((await post('pause')).json()['status'], 'pause_requested')
@@ -60,6 +71,7 @@ class DashboardControls(unittest.IsolatedAsyncioTestCase):
         from dashboard.backend.api.jobs import workflow_events
         self.assertIsNone((await self.client.get(self.route + '/workflow')).json()['workflow'])
         self.store.approve(self.ident)
+        self.assertTrue(self.store.start(self.ident, self.store.get(self.ident)['updated_at']))
         self.store.claim_next()
         self.store.attach_project(self.ident, self.ident)
         store = TaskStore(self.base / self.ident)
@@ -98,6 +110,7 @@ class DashboardControls(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_generation_errors_are_safe_in_snapshot_and_sse(self):
         self.store.approve(self.ident)
+        self.assertTrue(self.store.start(self.ident, self.store.get(self.ident)['updated_at']))
         self.store.claim_next()
         self.store.attach_project(self.ident, self.ident)
         store = TaskStore(self.base / self.ident)

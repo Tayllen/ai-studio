@@ -67,11 +67,11 @@ def load_control_key():
 CONTROL_KEY = load_control_key()
 
 
-def require_control(request: Request):
+def require_local(request: Request):
 
     host = request.headers.get("host", "")
 
-    if host not in ALLOWED_HOSTS:
+    if len(request.headers.getlist("host")) != 1 or host not in ALLOWED_HOSTS:
 
         raise HTTPException(
             403, "非法访问地址"
@@ -79,20 +79,24 @@ def require_control(request: Request):
 
     origin = request.headers.get("origin")
 
-    if origin and origin not in ALLOWED_ORIGINS:
+    if (len(request.headers.getlist("origin")) > 1
+            or (origin is not None and (origin not in ALLOWED_ORIGINS or origin != "http://" + host))
+            or len(request.headers.getlist("sec-fetch-site")) > 1
+            or request.headers.get("sec-fetch-site", "").lower() == "cross-site"):
 
         raise HTTPException(
             403, "禁止跨站操作"
         )
 
+
+def require_control(request: Request):
+    require_local(request)
     supplied = request.headers.get(
         "X-AI-Studio-Key", ""
     )
 
-    if not hmac.compare_digest(
-        supplied,
-        CONTROL_KEY,
-    ):
+    if (len(request.headers.getlist("X-AI-Studio-Key")) != 1
+            or not supplied.isascii() or not hmac.compare_digest(supplied, CONTROL_KEY)):
 
         raise HTTPException(
             401, "需要有效的操作密钥"

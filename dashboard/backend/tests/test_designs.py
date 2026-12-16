@@ -49,13 +49,13 @@ class DesignAPI(unittest.IsolatedAsyncioTestCase):
             {'id': 'card', 'title': 'Card', 'html': '<h1>Demo</h1>'}]})
 
     async def post(self, action, data):
-        return await self.client.post(self.route + '/' + action, headers=self.headers, json=data)
+        return await self.client.post(self.route + '/' + action, json=data)
 
     async def test_auth_every_read_and_action(self):
         for method, data in [('preview', {'version': 1}), ('snapshot', dict(self.action,page='home',width=390)),
                              ('approve', self.action), ('revise', dict(self.action,feedback='x'))]:
             url = self.route + '/' + method
-            for extras, status in [({}, 401), ({'Origin':'https://outside.invalid'}, 403),
+            for extras, status in [({'Origin':''}, 403), ({'Origin':'null'}, 403), ({'Origin':'https://outside.invalid'}, 403),
                                    ({'Host':'outside.invalid'}, 403)]:
                 headers = dict(self.headers, **extras) if extras else {}
                 resp = await self.client.post(url, json=data, headers=headers)
@@ -82,7 +82,7 @@ class DesignAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.post('approve', self.version_hash())).status_code,409)
         self.assertEqual((await self.post('preview',{'version':2})).json()['feedback'],'new private look')
         self.assertEqual((await self.post('approve',dict(self.version_hash(), sha256='0'*64))).status_code,409)
-        self.assertEqual((await self.post('approve',self.version_hash())).json()['status'],'approved')
+        self.assertEqual((await self.post('approve',self.version_hash())).json()['status'],'awaiting_start')
         self.assertEqual((await self.post('approve',self.version_hash())).status_code,409)
         self.assertEqual((await self.client.get('/api/designs')).json()['jobs'][0]['approved_version'],2)
         self.assertEqual((await self.post('preview',{'version':1})).json()['summary'],'private source A')
@@ -102,7 +102,8 @@ class DesignAPI(unittest.IsolatedAsyncioTestCase):
         index = await self.client.get('/api/designs')
         for key in ('codec', 'storage', 'private', 'sample', 'expanded_bytes'):
             self.assertNotIn(key, index.text)
-        self.assertEqual((await self.client.post(self.route+'/preview', json={'version': 2})).status_code, 401)
+        self.assertEqual((await self.client.post(self.route+'/preview', json={'version': 2},
+                                  headers={'Origin': 'https://outside.invalid'})).status_code, 403)
         self.assertEqual((await self.post('approve', current)).status_code, 409)
         view = await self.post('preview', {'version': 2, 'page': 'card15'})
         self.assertEqual(view.status_code, 200)

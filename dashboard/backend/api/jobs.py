@@ -6,9 +6,9 @@ import sqlite3
 from fastapi.responses import StreamingResponse
 from core.v4.run_control import snapshot
 from dashboard.backend.settings import WORKSPACE_DIR
-from dashboard.backend.security import require_control
+from dashboard.backend.security import require_control, require_local
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from dashboard.backend.services.job_store import JobStore
 from dashboard.backend.services.plan_summary import read_plan_summary
@@ -40,7 +40,7 @@ def list_jobs(monitor: bool = False):
     }
 
 
-@router.post("", status_code=201, dependencies=[Depends(require_control)])
+@router.post("", status_code=201, dependencies=[Depends(require_local)])
 def create_job(request: JobRequest):
 
     try:
@@ -90,7 +90,7 @@ def plan_summary(job_id: str):
     return summary
 
 
-@router.post("/{job_id}/approve", dependencies=[Depends(require_control)])
+@router.post("/{job_id}/approve", dependencies=[Depends(require_local)])
 def approve_job(job_id: str):
 
     if not store.approve(job_id):
@@ -102,7 +102,20 @@ def approve_job(job_id: str):
     return store.get(job_id)
 
 
-@router.post("/{job_id}/cancel", dependencies=[Depends(require_control)])
+class StartRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    updated_at: str = Field(min_length=1, max_length=64)
+
+
+@router.post("/{job_id}/start", dependencies=[Depends(require_control)])
+def start_job(job_id: str, request: StartRequest):
+    job = store.start(job_id, request.updated_at)
+    if not job:
+        raise HTTPException(409, "任务状态、方案或已确认设计已变化，请刷新后重试")
+    return job
+
+
+@router.post("/{job_id}/cancel", dependencies=[Depends(require_local)])
 def cancel_job(job_id: str):
 
     if not store.cancel(job_id):
@@ -116,7 +129,7 @@ def cancel_job(job_id: str):
 
 @router.post(
     "/{job_id}/retry",
-    dependencies=[Depends(require_control)],
+    dependencies=[Depends(require_local)],
 )
 def retry_job(job_id: str):
 
@@ -129,14 +142,14 @@ def retry_job(job_id: str):
     return store.get(job_id)
 
 
-@router.post("/{job_id}/pause", dependencies=[Depends(require_control)])
+@router.post("/{job_id}/pause", dependencies=[Depends(require_local)])
 def pause_job(job_id: str):
     if not store.pause(job_id):
-        raise HTTPException(409, "仅已审批且尚未提交交付的任务可以暂停")
+        raise HTTPException(409, "仅已授权启动且尚未提交交付的任务可以暂停")
     return store.get(job_id)
 
 
-@router.post("/{job_id}/resume", dependencies=[Depends(require_control)])
+@router.post("/{job_id}/resume", dependencies=[Depends(require_local)])
 def resume_job(job_id: str):
     if not store.resume(job_id):
         raise HTTPException(409, "任务尚未暂停或队列已满")
@@ -178,7 +191,7 @@ async def workflow_events(job_id: str):
             elif idle >= 15:
                 yield ': heartbeat\n\n'
                 idle = 0
-            if item['status'] in ('paused', 'cancelled', 'failed', 'completed', 'interrupted', 'awaiting_approval', 'awaiting_design'):
+            if item['status'] in ('paused', 'cancelled', 'failed', 'completed', 'interrupted', 'awaiting_approval', 'awaiting_design', 'awaiting_start'):
                 return
             await asyncio.sleep(1)
             idle += 1

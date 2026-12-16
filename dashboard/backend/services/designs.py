@@ -24,7 +24,7 @@ def init_schema(conn):
         created_at TEXT NOT NULL, previewed_at TEXT, PRIMARY KEY(job_id,version))''')
 
 
-def _source(job_id, requirement, plan):
+def source_digest(job_id, requirement, plan):
     return digest(encode([job_id, requirement, plan]))
 
 
@@ -33,7 +33,7 @@ def register(conn, job_id, plan):
         row = conn.execute('SELECT requirement,status FROM jobs WHERE id=?', (job_id,)).fetchone()
         if row['status'] == 'awaiting_approval':
             conn.execute('INSERT INTO design_reviews(job_id,source_sha256) VALUES (?,?)',
-                         (job_id, _source(job_id, row['requirement'], plan)))
+                         (job_id, source_digest(job_id, row['requirement'], plan)))
 
 
 def _bound(conn, job_id, *, status=None):
@@ -42,22 +42,39 @@ def _bound(conn, job_id, *, status=None):
     if not row or (status and row['status'] != status):
         raise ReviewConflict('非预期的设计状态')
     plan = json.loads(row['plan'])
-    if (plan.get('design_review') != {'enabled': True} or
-            _source(job_id, row['requirement'], plan) != row['source_sha256']):
+    if (not isinstance(plan, dict) or plan.get('design_review') != {'enabled': True}
+            or plan['design_review']['enabled'] is not True or
+            source_digest(job_id, row['requirement'], plan) != row['source_sha256']):
         raise ReviewConflict('设计任务的方案或需求已变化')
     return row
 
 
-def next_status(conn, job_id):
-    """Already-existing plans have no marker and keep their original behavior."""
-    row = conn.execute('SELECT plan FROM jobs WHERE id=?', (job_id,)).fetchone()
-    if row is None or not row['plan']:
+# Server-only metadata on non-visual jobs. Never expose it to the model,
+# project files or API. No schema migration or rewrite of existing queues.
+SOURCE_KEY = '_dashboard_start_sha256'
+
+
+def next_status(conn, job_id, *, pin=False):
+    """Decide the next *unauthorized* stage. Only start() may enqueue development."""
+    row = conn.execute('SELECT requirement, plan FROM jobs WHERE id=?', (job_id,)).fetchone()
+    if row is None or row['plan'] is None:
         return 'queued'
-    if not json.loads(row['plan']).get('design_review'):
-        if conn.execute('SELECT 1 FROM design_reviews WHERE job_id=?', (job_id,)).fetchone():
-            raise ReviewConflict('缺少设计审核标记')
-        return 'approved'
-    return 'approved' if _bound(conn, job_id)['approved_version'] else 'design_queued'
+    plan = json.loads(row['plan'])
+    if not isinstance(plan, dict) or not isinstance(plan.get('tasks'), list) or not row['requirement'].strip():
+        raise ReviewConflict('无效的开发方案')
+    if 'design_review' in plan:
+        return 'awaiting_start' if _bound(conn, job_id)['approved_version'] else 'design_queued'
+    if (conn.execute('SELECT 1 FROM design_reviews WHERE job_id=?', (job_id,)).fetchone()
+            or conn.execute('SELECT 1 FROM design_versions WHERE job_id=?', (job_id,)).fetchone()):
+        raise ReviewConflict('缺少设计审核标记')
+    recorded = plan.pop(SOURCE_KEY, None)
+    expected = source_digest(job_id, row['requirement'], plan)
+    if recorded is None and pin:  # legacy, before the first explicit start
+        plan[SOURCE_KEY] = expected
+        conn.execute('UPDATE jobs SET plan=? WHERE id=?', (encode(plan), job_id))
+    elif recorded is not None and recorded != expected:
+        raise ReviewConflict('方案或需求已变化')
+    return 'awaiting_start'
 
 
 def index(store):
@@ -99,7 +116,7 @@ def generation_input(store, job):
     with store.connect() as conn:
         conn.execute('BEGIN')
         r = _bound(conn, job['id'], status='designing')
-        if r['approved_version'] or _source(job['id'], job['requirement'], job['plan']) != r['source_sha256']:
+        if r['approved_version'] or source_digest(job['id'], job['requirement'], job['plan']) != r['source_sha256']:
             raise ReviewConflict('无效的生成任务')
         previous = _read(conn, r) if r['pending_feedback'] else None
         return {'previous': expand_design(previous['document']) if previous else None, 'feedback': r['pending_feedback'],
@@ -164,7 +181,7 @@ def decide(store, job_id, version, sha256, *, feedback=None):
         if feedback is None:
             conn.execute('''UPDATE design_reviews SET approved_version=?,approved_sha256=?,approved_at=?
                             WHERE job_id=?''', (version, sha256, stamp, job_id))
-            status = 'approved'
+            status = 'awaiting_start'
         else:
             conn.execute('UPDATE design_reviews SET pending_feedback=? WHERE job_id=?', (feedback, job_id))
             status = 'design_queued'
@@ -172,23 +189,37 @@ def decide(store, job_id, version, sha256, *, feedback=None):
         return {'id': job_id, 'status': status}
 
 
+def verified_design(conn, job, *, starting=False):
+    """Recheck the exact input and latest preview at BOTH authorization boundaries."""
+    job_id = job['id']
+    if next_status(conn, job_id) != 'awaiting_start':
+        raise ReviewConflict('方案或设计未确认')
+    row = conn.execute('SELECT status,plan,requirement,project_id FROM jobs WHERE id=?', (job_id,)).fetchone()
+    states = ('awaiting_start',) if starting else ('developing', 'pause_requested', 'cancel_requested')
+    plan = json.loads(row['plan'])
+    recorded = plan.pop(SOURCE_KEY, None)
+    if (row['status'] not in states or row['project_id'] not in (None, job_id)
+            or row['requirement'] != job['requirement'] or plan != job['plan']):
+        raise ReviewConflict('执行方案已改变')
+    if 'design_review' not in plan:
+        if starting and not recorded:
+            raise ReviewConflict('方案尚未绑定')
+        return None
+    r = _bound(conn, job_id)
+    if not r['approved_at'] or not r['approved_sha256'] or r['pending_feedback']:
+        raise ReviewConflict('设计审批记录不匹配')
+    item = _read(conn, r, sha256=r['approved_sha256'])
+    if item['version'] != r['approved_version'] or not item['previewed_at']:
+        raise ReviewConflict('已确认的版本已改变')
+    return item
+
+
 def approved_job(store, job):
     """Last check before even creating the project directory; no feedback in the project."""
     with store.connect() as conn:
         conn.execute('BEGIN')
-        if next_status(conn, job['id']) != 'approved':
-            raise ReviewConflict('设计未确认')
-        if not job['plan'].get('design_review'):
-            current = conn.execute('SELECT plan FROM jobs WHERE id=?', (job['id'],)).fetchone()
-            if json.loads(current['plan']) != job['plan']:
-                raise ReviewConflict('执行方案已改变')
+        item = verified_design(conn, job)
+        if item is None:
             return job
-        r = _bound(conn, job['id'])
-        if (r['status'] not in ('developing', 'pause_requested', 'cancel_requested') or not r['approved_at']
-                or _source(job['id'], job['requirement'], job['plan']) != r['source_sha256']):
-            raise ReviewConflict('设计审批记录不匹配')
-        item = _read(conn, r, sha256=r['approved_sha256'])
-        if item['version'] != r['approved_version'] or not item['previewed_at']:
-            raise ReviewConflict('已确认的版本已改变')
         marker, text = approved_record(item['version'], item['sha256'], item['document'])
         return dict(job, plan=dict(job['plan'], design_review=marker), approved_design=text)

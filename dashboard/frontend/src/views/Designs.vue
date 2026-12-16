@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  Check, Columns2, Download, Image, LockKeyhole, Monitor, Palette, RefreshCw,
+  Check, Columns2, Download, Eye, Image, Monitor, Palette, RefreshCw,
   Send, Smartphone, Tablet
 } from 'lucide-vue-next'
 import { useMonitorProjects } from '../services/monitorProjects'
 import DesignFrame from '../components/DesignFrame.vue'
 import {
-  checkPreview, DesignError, designPost, listDesigns, matches, savePrototype,
+  checkPreview, DesignError, designPost, listDesigns, matches, savePrototype, startHint,
   type Action, type DesignJob, type Preview
 } from '../utils/designs'
 
@@ -20,7 +20,7 @@ const devices = [
 ]
 const states = new Map([
   ['design_queued', '待生成'], ['designing', '生成中'], ['awaiting_design', '待确认'],
-  ['approved', '等待开发'], ['developing', '开发中'], ['completed', '已完成'],
+  ['awaiting_start', '待启动开发'], ['approved', '等待开发'], ['developing', '开发中'], ['completed', '已完成'],
   ['failed', '失败'], ['interrupted', '已中断'], ['cancel_requested', '取消中'],
   ['cancelled', '已取消'], ['paused', '已暂停'], ['verifying', '验收中']
 ])
@@ -63,7 +63,11 @@ const statusHint = computed(() => {
   if (current.status === 'design_queued') return '原型已进入生成队列，完成后可在这里预览。'
   if (current.status === 'designing') return '正在生成原型，完成后将自动更新版本列表。'
   if (failed.value) return '任务未完成，请先到「开发任务」查看失败原因。在原任务上重试设计会再次调用模型。'
-  if (current.approved_version != null) return `已确认 V${current.approved_version}，所有设计版本只读。`
+  if (current.approved_version != null) {
+    const readOnly = `已确认 V${current.approved_version}，所有设计版本只读。`
+    return current.status === 'awaiting_start' ? readOnly + startHint : readOnly
+  }
+  if (current.status === 'awaiting_start') return startHint
   if (!current.versions.length) return '当前任务暂无可预览的版本。'
   if (!latest.value) return '历史版本只读。请选择最新版本并加载预览后再提交改稿或审批。'
   if (current.status !== 'awaiting_design') return '当前任务不在设计确认阶段，版本只读。'
@@ -137,7 +141,7 @@ function chooseProject(id: string) {
 }
 
 // A project can exist without a prototype. Do not substitute another
-// project's design or keep its authorization, feedback or frame alive.
+// project's design or keep its pending operations, feedback or frame alive.
 watch(activeId, id => selectJob(id), { flush: 'sync' })
 
 function chooseComparison(value: string) {
@@ -147,8 +151,8 @@ function chooseComparison(value: string) {
   problem.value = ''
 }
 
-// Do not throw away an authorized preview on an unchanged poll. A different
-// publication or workflow state invalidates the pending prompt, draft and frames.
+// An unchanged poll keeps the preview. A different publication or workflow
+// state invalidates the pending confirmation, draft and frames.
 function identity(item?: DesignJob) {
   return item && JSON.stringify([item.id, item.status, item.approved_version,
     item.versions.map(v => [v.version, v.sha256])])
@@ -167,9 +171,8 @@ async function refresh() {
     listError.value = ''
     if (!jobId.value && monitorReady.value && !activeId.value && result[0]) chooseProject(result[0].id)
     else if (before !== identity(job.value)) {
-      const submitted = locked.value && job.value ? notice.value : ''
+      // Use the server's current stage, not an older submission notice.
       selectJob(jobId.value)
-      notice.value = submitted
     }
   } catch {
     if (task.signal.aborted) return
@@ -231,8 +234,20 @@ async function run(action: Action, side: Side = 'main', page?: string) {
     } else {
       // No duplicate approval while a stale index is catching up.
       locked.value = true
+      if (action === 'approve') {
+        const result = await response.json().catch(() => null)
+        if (task.signal.aborted) return
+        if (result?.status !== 'awaiting_start' || (result.id != null && result.id !== current.id) ||
+            (result.approved_version != null && result.approved_version !== version.version)) {
+          problem.value = '无法核对设计确认结果，请刷新任务状态。'
+          await refresh()
+          return
+        }
+        notice.value = `已确认 V${version.version}，待启动开发。${startHint}`
+      } else {
+        notice.value = '改稿意见已提交，正在等待新版本。'
+      }
       feedback.value = ''
-      notice.value = action === 'approve' ? `已确认 V${version.version}，任务将进入开发。` : '改稿意见已提交，正在等待新版本。'
       await refresh()
     }
   } catch (error) {
@@ -267,7 +282,8 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <p v-if="active" data-testid="design-current">当前项目：{{ active.label }}</p>
+    <!-- The global monitor can trail the design response by one poll. Show phase only from the design index. -->
+    <p v-if="active" data-testid="design-current">当前项目：{{ job ? `${job.title} · ${job.id}` : active.label }}</p>
     <div v-if="listError" class="banner danger" role="alert">{{ listError }}</div>
     <div v-if="!jobs.length" class="card placeholder">
       <Palette :size="34" />
@@ -306,7 +322,7 @@ onBeforeUnmount(() => {
       <template v-else>
         <section class="card workspace" aria-label="原型工作台">
           <div class="bar title-row">
-            <div class="identity"><h2>{{ job.title }}</h2><span class="state" :class="{ waiting: job.status === 'awaiting_design', failed }">{{ states.get(job.status) ?? '只读' }}</span></div>
+            <div class="identity"><h2>{{ job.title }}</h2><span class="state" :class="{ waiting: job.status === 'awaiting_design' || job.status === 'awaiting_start', failed }">{{ states.get(job.status) ?? '只读' }}</span></div>
             <small>更新于 {{ displayDate(job.updated_at) }}</small>
           </div>
           <div v-if="notice" class="banner success" role="status">{{ notice }}</div>
@@ -355,11 +371,11 @@ onBeforeUnmount(() => {
                   <p v-if="panel.preview.feedback" class="summary"><span>上次改稿意见：</span>{{ panel.preview.feedback }}</p>
                 </template>
                 <div v-else class="placeholder canvas">
-                  <LockKeyhole :size="28" />
-                  <h3>{{ panel.side === 'main' ? '加载交互原型' : '加载历史版本' }}</h3>
-                  <p>每次请求单独授权，不保存操作密钥。</p>
+                  <Eye :size="28" />
+                  <h3>{{ panel.side === 'main' ? '交互原型' : '历史版本' }}</h3>
+                  <p>点击下方按钮加载所选版本，不会自动预览。</p>
                   <button class="blue" :disabled="!!busy || !!listError" @click="run('preview', panel.side)">
-                    <Columns2 v-if="panel.side === 'compare'" :size="16" />{{ panel.side === 'main' ? '授权预览' : '加载对比' }}
+                    <Columns2 v-if="panel.side === 'compare'" :size="16" />{{ panel.side === 'main' ? '预览原型' : '加载对比' }}
                   </button>
                 </div>
               </article>
@@ -370,13 +386,14 @@ onBeforeUnmount(() => {
                 <p class="summary">只在本机浏览器显示，不上传或保存。请选择与设计相同设备和页面的截图。</p>
               </article>
             </div>
-            <p v-if="primary" class="help">原型内可点击链接切页。切换首屏需重新授权，导出使用主版本选定的首屏和设备宽度。</p>
+            <p v-if="primary" class="help">原型内可点击链接切页。导出使用主版本选定的首屏，PNG 还会使用当前设备宽度。</p>
           </template>
         </section>
         <section v-if="reviewable && revision" class="card review" aria-label="设计审批">
           <div class="bar"><h2>审阅 V{{ revision.version }}</h2><small :title="revision.sha256">SHA-256 · {{ revision.sha256.slice(0, 12) }}</small></div>
-          <p v-if="!primary">请先加载最新版本，再提交改稿意见或确认开发。</p>
+          <p v-if="!primary">请先预览最新版本，再提交改稿意见或确认设计。</p>
           <template v-else>
+            <p>确认设计后不会自动开始开发。{{ startHint }}</p>
             <label for="design-feedback">改稿意见</label>
             <textarea id="design-feedback" v-model="feedback" :disabled="!!busy" maxlength="2000" rows="3"
               placeholder="例如：把首页筛选移到顶部，突出主按钮，保留当前配色。" />
@@ -384,7 +401,7 @@ onBeforeUnmount(() => {
               <small>改稿会再次调用模型 · {{ feedback.length }} / 2000</small>
               <div class="tools">
                 <button :disabled="!canRevise" @click="run('revise')"><Send :size="15" />提交改稿</button>
-                <button class="blue" :disabled="!editable" @click="run('approve')"><Check :size="16" />确认并开始开发</button>
+                <button class="blue" :disabled="!editable" @click="run('approve')"><Check :size="16" />确认设计</button>
               </div>
             </div>
           </template>

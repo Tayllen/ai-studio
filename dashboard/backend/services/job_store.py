@@ -107,6 +107,8 @@ class JobStore:
 
                 data[field] = json.loads(data[field])
 
+        if isinstance(data['plan'], dict):
+            data['plan'].pop(designs.SOURCE_KEY, None)
         return data
 
     def submit(self, title, requirement):
@@ -135,7 +137,7 @@ class JobStore:
                 SELECT COUNT(*) FROM jobs
                 WHERE status IN (
                     'queued',
-                    'awaiting_approval', 'design_queued', 'awaiting_design',
+                    'awaiting_approval', 'design_queued', 'awaiting_design', 'awaiting_start',
                     'approved'
                 )
             """).fetchone()[0]
@@ -275,8 +277,14 @@ class JobStore:
     def save_plan(self, job_id, plan, project_id=None):
 
         plan = tag_plan(plan)
+        plan.pop(designs.SOURCE_KEY, None)
 
         with self.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if 'design_review' not in plan:
+                row = conn.execute('SELECT requirement FROM jobs WHERE id=?', (job_id,)).fetchone()
+                if row:
+                    plan[designs.SOURCE_KEY] = designs.source_digest(job_id, row['requirement'], plan)
 
             cursor = conn.execute("""
                 UPDATE jobs
@@ -303,14 +311,34 @@ class JobStore:
         with self.connect() as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
-                target = designs.next_status(conn, job_id)
-            except (TypeError, ValueError):
+                if not conn.execute("SELECT 1 FROM jobs WHERE id=? AND status='awaiting_approval'", (job_id,)).fetchone():
+                    return False
+                target = designs.next_status(conn, job_id, pin=True)
+            except (TypeError, ValueError, RecursionError, OverflowError):
                 return False
             if target == 'queued':
                 return False
             return conn.execute("""
                 UPDATE jobs SET status=?, updated_at=? WHERE id=? AND status='awaiting_approval'
             """, (target, now(), job_id)).rowcount == 1
+
+    def start(self, job_id, updated_at):
+        """One-use compare-and-set. Return the approved snapshot before a worker can claim it."""
+        with self.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute("""
+                SELECT * FROM jobs WHERE id=? AND status='awaiting_start' AND updated_at=?
+            """, (job_id, updated_at)).fetchone()
+            if not row:
+                return None
+            try:
+                job = self.decode(row)
+                designs.verified_design(conn, job, starting=True)
+            except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
+                return None
+            stamp = now()
+            conn.execute("UPDATE jobs SET status='approved',updated_at=? WHERE id=?", (stamp, job_id))
+            return dict(job, status='approved', updated_at=stamp)
 
     def pause(self, job_id):
         # Only approved development can be resumed. Never promote an unapproved plan.
@@ -324,20 +352,27 @@ class JobStore:
     def resume(self, job_id):
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            waiting = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design')").fetchone()[0]
+            waiting = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start')").fetchone()[0]
             if waiting >= MAX_QUEUED_JOBS:
                 return False
+            if not conn.execute("SELECT 1 FROM jobs WHERE id=? AND status='paused'", (job_id,)).fetchone():
+                return False
+            try:
+                if designs.next_status(conn, job_id, pin=True) != 'awaiting_start':
+                    return False
+            except (TypeError, ValueError, RecursionError, OverflowError):
+                return False
             return conn.execute("""
-                UPDATE jobs SET status='approved', error=NULL, result=NULL, updated_at=?
+                UPDATE jobs SET status='awaiting_start', error=NULL, result=NULL, updated_at=?
                 WHERE id=? AND status='paused' AND plan IS NOT NULL
             """, (now(), job_id)).rowcount == 1
 
     def cancel(self, job_id):
         with self.connect() as conn:
             return conn.execute("""
-                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','paused')
+                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start','paused')
                     THEN 'cancelled' ELSE 'cancel_requested' END, updated_at=?
-                WHERE id=? AND status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','paused',
+                WHERE id=? AND status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start','paused',
                     'planning', 'designing','developing','verifying','building','testing','repairing','pause_requested')
             """, (now(), job_id)).rowcount == 1
 
@@ -443,7 +478,7 @@ class JobStore:
                 SELECT COUNT(*) FROM jobs
                 WHERE status IN (
                     'queued',
-                    'awaiting_approval', 'design_queued', 'awaiting_design',
+                    'awaiting_approval', 'design_queued', 'awaiting_design', 'awaiting_start',
                     'approved'
                 )
             """).fetchone()[0]
@@ -470,8 +505,8 @@ class JobStore:
                 return False
 
             try:
-                status = designs.next_status(conn, job_id)
-            except (TypeError, ValueError):
+                status = designs.next_status(conn, job_id, pin=True)
+            except (TypeError, ValueError, RecursionError, OverflowError):
                 return False
 
             cursor = conn.execute("""
