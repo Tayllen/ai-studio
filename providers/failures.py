@@ -11,6 +11,8 @@ MESSAGES = {
     'provider_quota': '已达到使用额度上限，请查看配额或重置时间',
     'provider_rate': '请求被限流，请稍后再试',
     'provider_timeout': '模型请求超时，请检查网络或服务状态',
+    'provider_plan_timeout': '已达到本地规划时限，未取得完整方案，未自动重试',
+    'provider_plan_limit': '规划输出超过本地安全上限，未保存不完整方案',
     'provider_network': '无法连接模型服务，请检查网络、代理或证书',
     'provider_unavailable': '模型服务暂不可用，请稍后再试',
     'provider_model': '当前入口不支持或找不到该型号，请检查模型目录',

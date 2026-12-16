@@ -7,6 +7,8 @@ from contextlib import contextmanager
 
 from dashboard.backend.settings import DASHBOARD_ROOT
 from dashboard.backend.services import designs
+from dashboard.backend.services.planning_activity import read_activity
+from providers.failures import MESSAGES
 from core.v4.design_review import tag_plan
 
 
@@ -191,8 +193,11 @@ class JobStore:
             rows = conn.execute("""
                 SELECT id, title, status, project_id, created_at, updated_at,
                        plan IS NOT NULL AS has_plan,
-                       CASE WHEN status = 'failed' AND instr(error, '模型请求超时') > 0
-                            THEN 'timeout' END AS failure_kind
+                       CASE WHEN status = 'failed' THEN CASE
+                           WHEN error = ? THEN 'planning_deadline'
+                           WHEN error = ? THEN 'planning_output_limit'
+                           WHEN instr(error, '模型请求超时') > 0 THEN 'timeout'
+                       END END AS failure_kind
                 FROM jobs
                 WHERE status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
                    OR rowid IN (
@@ -200,8 +205,15 @@ class JobStore:
                        ORDER BY created_at DESC, rowid DESC LIMIT 200
                    )
                 ORDER BY created_at DESC, rowid DESC
-            """)
-            return [dict(row, has_plan=bool(row['has_plan'])) for row in rows]
+            """, ('Codex · ' + MESSAGES['provider_plan_timeout'],
+                  'Codex · ' + MESSAGES['provider_plan_limit']))
+            result = [dict(row, has_plan=bool(row['has_plan'])) for row in rows]
+        for row in result:
+            if row['status'] == 'planning':
+                activity = read_activity(self.db_path, row)
+                if activity is not None:
+                    row['planning_call'] = activity
+        return result
 
     def claim_next(self):
 

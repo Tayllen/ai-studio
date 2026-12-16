@@ -12,6 +12,9 @@ from dashboard.backend.worker import design
 
 from core.v4.process_lock import execution_lock, GLOBAL_LOCK
 from providers.failures import ProviderFailure
+from providers.model_router import manager_planning
+from providers.planning_process import PlanningCancelled
+from dashboard.backend.services.planning_activity import PlanningActivity
 from core.v4.model_limiter import POOL
 from core.v4.model_metrics import report_metrics
 from core.v4.system_config import load_config
@@ -66,9 +69,10 @@ class Worker:
                 if self.store.get(job_id)["status"] == "cancel_requested":
                     self.store.finish(job_id, success=False)
                     return
-                plan = self.adapter.plan(
-                    job["requirement"]
-                )
+                activity = PlanningActivity(self.store.db_path, job,
+                                            load_config()['CODEX_PLANNING_TIMEOUT'])
+                with manager_planning(activity):
+                    plan = self.adapter.plan(job["requirement"])
 
                 self.store.save_plan(
                     job_id,
@@ -127,6 +131,10 @@ class Worker:
                     result["status"],
                     flush=True,
                 )
+
+        except PlanningCancelled:
+            # finish resolves the existing cancel_requested state, never a retry.
+            self.store.finish(job_id, success=False)
 
         except Exception as error:
 

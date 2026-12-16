@@ -9,7 +9,8 @@ from providers.failures import ProviderFailure, codex_failure, from_exception
 
 class CodexProvider:
 
-    def __init__(self, model=None):
+    def __init__(self, model=None, *, planning=None):
+        self.planning = planning
         self.model = None if model == "default" else model
         self.home = Path.home() / ".codex-business"
 
@@ -49,10 +50,13 @@ class CodexProvider:
         with TemporaryDirectory(prefix="studio-codex-") as cwd:
 
             try:
-                result = subprocess.run(
-                    command, input=prompt, cwd=cwd, env=env, text=True,
-                    capture_output=True, timeout=600,
-                )
+                if self.planning is None:
+                    result = subprocess.run(
+                        command, input=prompt, cwd=cwd, env=env, text=True,
+                        capture_output=True, timeout=600,
+                    )
+                else:
+                    result = self._run_planning(command, prompt, cwd, env)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise from_exception(exc, 'codex') from None
 
@@ -101,3 +105,22 @@ class CodexProvider:
         print("[Token]", usage, flush=True)
 
         return messages[-1]
+
+    def _run_planning(self, command, prompt, cwd, env):
+        from providers.planning_process import PlanningCancelled, PlanningOutputLimit, run_planning
+
+        call = self.planning
+        with call.observe(self.model):
+            if call.cancelled():
+                raise PlanningCancelled()
+            try:
+                result = run_planning(command, prompt=prompt, cwd=cwd, env=env,
+                                      timeout=call.timeout, on_event=call.on_event,
+                                      cancelled=call.cancelled)
+            except subprocess.TimeoutExpired:
+                # A local deadline is not evidence of a network or provider failure.
+                print(f'[Manager] 本地规划时限 {call.timeout}s 已到 · CLI 事件 {call.events} 次', flush=True)
+                raise ProviderFailure('provider_plan_timeout', 'codex') from None
+            except PlanningOutputLimit:
+                raise ProviderFailure('provider_plan_limit', 'codex') from None
+            return result

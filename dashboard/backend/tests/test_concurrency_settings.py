@@ -1,4 +1,5 @@
 """Only exercise the existing configuration API against disposable paths and jobs."""
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -72,3 +73,32 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.save(MODEL_CODEX_LIMIT=1)).status_code, 409)
         self.assertFalse(self.path.exists())
         self.assertEqual(settings_manager.list_backups(), [])
+
+    async def test_planning_timeout_routing_and_legacy_config(self):
+        key = 'CODEX_PLANNING_TIMEOUT'
+        self.assertEqual(self.cfg[key], 1800)
+        old = self.cfg.copy()
+        old.pop(key)
+        self.path.write_text(json.dumps(old))
+        self.assertEqual(system_config.load_config(), self.cfg)
+        self.assertEqual(json.loads(self.path.read_text()), old)
+        for value in (0, 59, 3601, 80.1, True, '1800'):
+            self.assertEqual((await self.save(**{key: value})).status_code, 400)
+        broken = old.copy()
+        broken.pop('MAX_WORKERS')
+        with self.assertRaises(ValueError):
+            system_config.validate(broken, legacy=True)
+        with self.assertRaises(ValueError):
+            system_config.validate(old)
+        saved = await self.save(**{key: 2400})
+        self.assertEqual(saved.status_code, 200)
+        self.assertFalse(saved.json()['restart_required'])
+        self.assertEqual(system_config.load_config(), dict(self.cfg, CODEX_PLANNING_TIMEOUT=2400))
+        backup = saved.json()['backup_id']
+        (settings_manager.BACKUPS / (backup + '.json')).write_text(json.dumps(old))
+        restored = await self.client.post('/api/settings/restore/' + backup, headers=self.headers,
+            json={'revision': settings_manager.revision(system_config.load_config())})
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(system_config.load_config(), self.cfg)
+        self.jobs.submit('demo', 'demo')
+        self.assertEqual((await self.save(**{key: 3600})).status_code, 409)

@@ -14,7 +14,7 @@ const saving = ref(false)
 const error = ref('')
 const tab = ref('resource')
 const settingsUpdated = ref(false)
-const applyHint = 'Worker 空闲后会自动重读模型并发上限，无需重启。其他设置需重启 Worker 和 Dashboard 才能生效。'
+const applyHint = 'Worker 空闲后会自动重读模型并发上限和 Codex 规划时限，无需重启。其他设置需重启 Worker 和 Dashboard 才能生效。'
 
 const modelLimits = [
   ['MODEL_GLOBAL_LIMIT', '模型总并发', '个'],
@@ -27,6 +27,11 @@ const groups = [
     title: '模型并发上限',
     hint: '各渠道上限不能超过模型总并发。保存后，Worker 会在空闲时自动重读。',
     fields: modelLimits
+  },
+  {
+    title: '项目经理 · Codex 规划',
+    hint: '仅影响下一次 Dashboard 规划。默认 1800 秒，达到上限即停止本次调用，不自动重试。其他角色和构建超时不变。',
+    fields: [['CODEX_PLANNING_TIMEOUT', '项目规划时限', '秒']]
   },
   {
     title: 'Agent与任务调度',
@@ -84,6 +89,11 @@ const changed = computed(() =>
 
 const limitError = computed(() => {
   if (!data.value || !config.value) return ''
+  const seconds = config.value.CODEX_PLANNING_TIMEOUT
+  const limits = data.value.limits.CODEX_PLANNING_TIMEOUT
+  if (limits && (!Number.isInteger(seconds) || seconds < limits[0] || seconds > limits[1])) {
+    return `项目规划时限必须是 ${limits[0]} 至 ${limits[1]} 之间的整数秒`
+  }
   for (const [id, label] of modelLimits) {
     const value = config.value[id]
     const [min, max] = data.value.limits[id]
@@ -404,7 +414,7 @@ function copyRestart() {
               <p v-if="group.hint">{{ group.hint }}</p>
 
               <div
-                v-for="field in group.fields"
+                v-for="field in group.fields.filter(f => data.limits[f[0]!])"
                 :key="field[0]"
                 class="setting-row"
               >

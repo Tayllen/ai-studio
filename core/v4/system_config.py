@@ -27,6 +27,7 @@ DEFAULTS = {
     "MAX_TASK_CPU": 8,
     "MAX_TASK_MEMORY_MB": 8192,
 
+    "CODEX_PLANNING_TIMEOUT": 1800,
     "DEFAULT_TIMEOUT": 600,
     "HEAVY_TASK_TIMEOUT": 1200,
 
@@ -105,6 +106,7 @@ LIMITS = {
     "MAX_TASK_CPU": (4, 16),
     "MAX_TASK_MEMORY_MB": (4096, 16384),
 
+    "CODEX_PLANNING_TIMEOUT": (60, 3600),
     "DEFAULT_TIMEOUT": (60, 3600),
     "HEAVY_TASK_TIMEOUT": (60, 7200),
 
@@ -141,10 +143,15 @@ def host_resources():
     }
 
 
-def validate(data):
+def validate(data, *, legacy=False):
 
     if not isinstance(data, dict):
         raise ValueError("配置格式无效")
+
+    # Only upgrade a complete old file/backup, never an incomplete settings POST.
+    key = "CODEX_PLANNING_TIMEOUT"
+    if legacy and set(data) == set(DEFAULTS) - {key}:
+        data = {**data, key: DEFAULTS[key]}
 
     if set(data) != set(DEFAULTS):
         raise ValueError("配置字段不完整或包含未知字段")
@@ -258,7 +265,7 @@ def load_config():
         CONFIG_PATH.read_text(encoding="utf-8")
     )
 
-    return validate(data)
+    return validate(data, legacy=True)
 
 
 def save_config(data):

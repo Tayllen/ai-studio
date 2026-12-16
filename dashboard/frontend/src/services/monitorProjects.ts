@@ -10,15 +10,31 @@ export interface MonitorJob {
   updated_at: string
   failure_kind?: string | null
   has_plan?: boolean
+  planning_call?: {
+    provider: 'codex'
+    model: string
+    elapsed_s: number
+    timeout_s: number
+    last_event_age_s: number | null
+    phase: 'starting' | 'started' | 'activity' | 'waiting' | 'finishing'
+    events: number
+  }
 }
 
 interface Workspace {
   id: string
   status?: string
+  total?: number
+  completed?: number
+  running?: number
+  pending?: number
+  blocked?: number
+  failed?: number
+  progress?: number
   agents: Record<string, unknown>
 }
 
-interface MonitorProject extends Workspace {
+export interface MonitorProject extends Workspace {
   label: string
   ready: boolean
   job?: MonitorJob
@@ -38,6 +54,37 @@ export function stageName(job: MonitorJob) {
   return stages[job.status] || job.status
 }
 
+export function planningFailure(job: MonitorJob) {
+  if (job.status !== 'failed') return ''
+  switch (job.failure_kind) {
+    case 'timeout': return '模型请求超时'
+    case 'planning_deadline': return '本地规划时限已到'
+    case 'planning_output_limit': return '规划输出超过安全上限'
+    default: return '请在开发任务中查看失败原因'
+  }
+}
+
+// Keep only monitor fields, even when the submission response also contains
+// the private requirement. A call is a snapshot, not a local running timer.
+function summary(job: MonitorJob): MonitorJob {
+  const { id, title, status, project_id, created_at, updated_at, failure_kind, has_plan } = job
+  if (!id || typeof id !== 'string' || typeof status !== 'string' || typeof title !== 'string') {
+    throw new Error('Invalid job summary')
+  }
+  const row: MonitorJob = { id, title, status, project_id, created_at, updated_at, failure_kind, has_plan }
+  const call = job.planning_call
+  if (status !== 'planning' || !call) return row
+  const { provider, model, elapsed_s, timeout_s, last_event_age_s, phase, events } = call
+  if (provider === 'codex' && typeof model === 'string' && model.trim() &&
+      Number.isFinite(elapsed_s) && elapsed_s >= 0 && Number.isFinite(timeout_s) && timeout_s > 0 &&
+      (last_event_age_s === null || (Number.isFinite(last_event_age_s) && last_event_age_s >= 0)) &&
+      ['starting', 'started', 'activity', 'waiting', 'finishing'].includes(phase) &&
+      Number.isSafeInteger(events) && events >= 0) {
+    row.planning_call = { provider, model, elapsed_s, timeout_s, last_event_age_s, phase, events }
+  }
+  return row
+}
+
 // Dashboard workspaces use their original Job ID. Never infer a binding from
 // a title, nor use an unrelated project_id as a directory to fetch.
 export function mergeProjects(jobs: MonitorJob[], folders: Workspace[]): MonitorProject[] {
@@ -45,10 +92,9 @@ export function mergeProjects(jobs: MonitorJob[], folders: Workspace[]): Monitor
   const rows = new Map<string, MonitorProject>()
   for (const job of jobs) {
     if (rows.has(job.id)) continue
-    const folder = byId.get(job.id)
-    const ready = !!folder && job.project_id === job.id
+    const folder = job.project_id === job.id ? byId.get(job.id) : undefined
     rows.set(job.id, {
-      id: job.id, job, ready, agents: ready ? folder.agents : {},
+      ...folder, id: job.id, job, ready: !!folder, agents: folder?.agents ?? {},
       label: `${job.title} · ${stageName(job)} · ${job.id}`
     })
   }
@@ -58,7 +104,7 @@ export function mergeProjects(jobs: MonitorJob[], folders: Workspace[]): Monitor
   return [...rows.values()]
 }
 
-// These two views are mounted alternately. Share only monitor summaries and
+// These views are mounted alternately. Share only monitor summaries and
 // the user's selection in this tab, never a requirement, plan or control key.
 const selected = ref('')
 const jobs = shallowRef<MonitorJob[]>([])
@@ -72,10 +118,11 @@ function listen() {
   try { return new BroadcastChannel(channelName) } catch { return null }
 }
 
-export function rememberSubmitted({ id, title, status, project_id, created_at, updated_at }: MonitorJob) {
+export function rememberSubmitted(job: MonitorJob) {
+  const row = summary(job)
   revision++
-  jobs.value = [{ id, title, status, project_id, created_at, updated_at }, ...jobs.value.filter(j => j.id !== id)]
-  if (!selected.value) selected.value = id
+  jobs.value = [row, ...jobs.value.filter(j => j.id !== row.id)]
+  if (!selected.value) selected.value = row.id
   // Other tabs re-read their own authenticated origin. No job data is broadcast.
   const channel = listen()
   channel?.postMessage('refresh')
@@ -107,10 +154,19 @@ export function useMonitorProjects() {
       const data = await api<{ jobs: MonitorJob[] }>('/api/jobs?monitor=true')
       if (stopped || before !== revision) return
       if (!Array.isArray(data.jobs)) throw new Error('jobs')
-      jobs.value = data.jobs
+      jobs.value = data.jobs.map(summary)
       jobError.value = ''
     } catch {
-      if (!stopped) jobError.value = '任务状态暂时无法更新，保留上次记录。'
+      if (!stopped && before === revision) {
+        jobError.value = '任务状态暂时无法更新，保留上次记录。'
+        // A retained job summary is not evidence of a still-active model call.
+        jobs.value = jobs.value.map(row => {
+          if (!row.planning_call) return row
+          const retained = { ...row }
+          delete retained.planning_call
+          return retained
+        })
+      }
     } finally {
       pending = false
       if (!stopped) {
@@ -128,7 +184,9 @@ export function useMonitorProjects() {
     try {
       const data = await api<{ projects: Workspace[]; unavailable?: string[] }>('/api/projects')
       if (stopped) return
-      if (!Array.isArray(data.projects)) throw new Error('projects')
+      if (!Array.isArray(data.projects) || data.projects.some(p => !p || typeof p.id !== 'string' || !p.id)) {
+        throw new Error('projects')
+      }
       folders.value = data.projects
       folderError.value = data.unavailable?.length ? '部分项目的任务图暂时无法读取。' : ''
     } catch {

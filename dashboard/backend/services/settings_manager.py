@@ -179,7 +179,8 @@ def update_settings(data, expected_revision):
         "success": True,
         "backup_id": backup_id,
         "restart_required": any(current[k] != value for k, value in data.items()
-                                if k not in {"MODEL_GLOBAL_LIMIT", "MODEL_CODEX_LIMIT", "MODEL_OPENROUTER_LIMIT"}),
+                                if k not in {"MODEL_GLOBAL_LIMIT", "MODEL_CODEX_LIMIT",
+                                             "MODEL_OPENROUTER_LIMIT", "CODEX_PLANNING_TIMEOUT"}),
     }
 
 
@@ -205,6 +206,6 @@ def restore_settings(backup_id, expected_revision):
     )
 
     return update_settings(
-        data,
+        validate(data, legacy=True),
         expected_revision,
     )

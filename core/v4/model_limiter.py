@@ -8,6 +8,7 @@ from pathlib import Path
 from core.v4.run_control import StopWorkflow, boundary, model_start
 from core.v4.system_config import load_config
 from providers.failures import ProviderFailure
+from providers.planning_process import PlanningCancelled
 from providers.model_router import ModelRouter
 
 MODEL_CONFIG = Path(__file__).resolve().parents[2] / 'config/models_v3.json'
@@ -101,7 +102,7 @@ class ModelPool:
         try:
             yield waited
             outcome = 'completed'
-        except StopWorkflow:
+        except (StopWorkflow, PlanningCancelled):
             outcome = None
             raise
         except ProviderFailure as exc:

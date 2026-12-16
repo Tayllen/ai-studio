@@ -65,11 +65,11 @@ const limits = {
   MAX_WORKERS: [1, 10], MAX_QUEUED_TASKS: [10, 500], MAX_QUEUED_JOBS: [1, 100],
   TOTAL_CPU_BUDGET: [4, 36], TOTAL_MEMORY_MB: [4096, 32768], MIN_AVAILABLE_MEMORY_MB: [4096, 12288],
   MAX_TASK_CPU: [4, 16], MAX_TASK_MEMORY_MB: [4096, 16384], MAX_REPAIR_ATTEMPTS: [0, 5],
-  DEFAULT_TIMEOUT: [60, 3600], HEAVY_TASK_TIMEOUT: [60, 7200], MIN_C_FREE_GB: [10, 100],
+  CODEX_PLANNING_TIMEOUT: [60, 3600], DEFAULT_TIMEOUT: [60, 3600], HEAVY_TASK_TIMEOUT: [60, 7200], MIN_C_FREE_GB: [10, 100],
   MIN_D_FREE_GB: [15, 200], MIN_E_FREE_GB: [15, 200]
 }
 const initial = { ...Object.fromEntries(Object.entries(limits).map(([id, [min]]) => [id, min])),
-  MODEL_GLOBAL_LIMIT: 3, MODEL_CODEX_LIMIT: 1, MODEL_OPENROUTER_LIMIT: 2, ROLE_RESOURCES: {} }
+  CODEX_PLANNING_TIMEOUT: 1800, MODEL_GLOBAL_LIMIT: 3, MODEL_CODEX_LIMIT: 1, MODEL_OPENROUTER_LIMIT: 2, ROLE_RESOURCES: {} }
 let config = initial, revision = 'r1'
 const settings = compile('views/Settings.vue', {
   vue, '../components/ModelConcurrency.vue': panel,
@@ -163,6 +163,14 @@ async function test() {
   for (const [name, max] of [['模型总并发', 8], ['Codex并发', 3], ['OpenRouter并发', 5]]) {
     const field = input(name); assert.deepEqual([field.min, field.max, field.precision], [1, max, 0])
   }
+  const planning = input('项目规划时限')
+  assert.deepEqual([planning.min, planning.max, planning.modelValue], [60, 3600, 1800])
+  for (const seconds of [0, 59, 3601, 60.1, undefined]) {
+    await change('项目规划时限', seconds); assert(button('保存系统设置').disabled)
+    assert.match(text(root), /项目规划时限必须是/)
+  }
+  await change('项目规划时限', 2200); assert(!button('保存系统设置').disabled)
+  await click('放弃修改'); assert.equal(input('项目规划时限').modelValue, 1800)
   await change('模型总并发', 1); assert(button('保存系统设置').disabled)
   assert.match(text(root), /OpenRouter并发不能超过模型总并发/)
   await change('模型总并发', 2); await change('Codex并发', 3)

@@ -1,10 +1,26 @@
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from providers.codex_provider import CodexProvider
 from providers.openrouter_provider import OpenRouterProvider
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+# Only the synchronous Dashboard planning call gets this policy. The CLI,
+# development, design and verification keep their own execution semantics.
+_planning = ContextVar('dashboard_planning', default=None)
+
+
+@contextmanager
+def manager_planning(activity):
+    token = _planning.set(activity)
+    try:
+        yield
+    finally:
+        _planning.reset(token)
 
 
 class ModelRouter:
@@ -28,7 +44,7 @@ class ModelRouter:
         )
 
         if provider == "codex":
-            return CodexProvider(model=model)
+            return CodexProvider(model=model, planning=_planning.get() if role == 'manager' else None)
 
         if provider == "openrouter":
             return OpenRouterProvider(

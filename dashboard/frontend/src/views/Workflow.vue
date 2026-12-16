@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  computed,
   ref,
   shallowRef,
   watch,
@@ -22,6 +23,7 @@ import { Controls } from '@vue-flow/controls'
 import { MiniMap } from '@vue-flow/minimap'
 
 import AgentTaskNode from '../components/AgentTaskNode.vue'
+import PlanningNode from '../components/PlanningNode.vue'
 
 import {
   layoutTasks,
@@ -30,7 +32,7 @@ import {
 } from '../utils/workflow'
 
 import { api } from '../services/api'
-import { useMonitorProjects } from '../services/monitorProjects'
+import { planningFailure, stageName, useMonitorProjects } from '../services/monitorProjects'
 import JobStage from '../components/JobStage.vue'
 
 import '@vue-flow/core/dist/style.css'
@@ -47,9 +49,23 @@ const edges = shallowRef<Edge[]>([])
 const error = ref('')
 const updated = ref('')
 
-const { fitView } = useVueFlow({
-  id: 'project-workflow'
+const { fitView, dimensions } = useVueFlow('project-workflow')
+
+// The pre-workspace graph represents one observed stage. It is never passed
+// through layoutTasks and has no invented tasks, attempts or dependency edges.
+const planning = computed(() => {
+  const row = project.value
+  const job = row?.job
+  if (!job || row.ready) return null
+  const design = ['design_queued', 'designing', 'awaiting_design'].includes(job.status)
+  const earlyStop = ['failed', 'interrupted', 'cancelled', 'cancel_requested'].includes(job.status)
+    && !job.project_id && job.has_plan !== true
+  if (!design && !earlyStop && !['queued', 'planning', 'awaiting_approval'].includes(job.status)) return null
+  const role = design ? 'designer' as const : 'manager' as const
+  return { id: `stage:${role}:${job.id}`, role, job }
 })
+const planningSelected = ref(false)
+const canvasKey = computed(() => project.value?.ready ? `workspace:${project.value.id}` : planning.value?.id || '')
 
 let lastProject = ''
 let topology = ''
@@ -67,13 +83,23 @@ function currentStage(run: any) {
   return stages[key] || key
 }
 
-function openTask(event: NodeMouseEvent) {
-  selectedTask.value = event.node.data
+function openTask({ node }: NodeMouseEvent) {
+  if (node.type === 'planning') {
+    planningSelected.value = planning.value?.id === node.id
+    return
+  }
+  if (project.value?.ready) selectedTask.value = tasks.value.find(task => task.id === node.id) || null
 }
 
 function resetView() {
-  fitView({ padding: 0.2 })
+  if (nodes.value.length) void fitView(planning.value ? { padding: 0.1, maxZoom: 1.15 } : { padding: 0.2 })
 }
+
+// Refit the single stage when rotating a phone, but do not recenter on each
+// telemetry refresh or discard the user's zoom on the development graph.
+watch(() => [dimensions.value.width, dimensions.value.height], () => {
+  if (planning.value) resetView()
+}, { flush: 'post' })
 
 function reportStatus(report: any) {
 
@@ -95,6 +121,9 @@ async function loadProject(id: string, current: () => boolean) {
     ])
 
     if (!current()) return
+
+    if (!Array.isArray(detail.tasks) || (detail.id != null && detail.id !== id) ||
+        (life.project_id != null && life.project_id !== id)) throw new Error('Project mismatch')
 
     const timings = new Map<string, any>((life.workflow?.nodes || []).map((n: any) => [n.id, n]))
     tasks.value = detail.tasks.map((t: any) => ({ ...t, ...timings.get(t.id) }))
@@ -146,7 +175,7 @@ async function loadProject(id: string, current: () => boolean) {
       topology = signature
 
       await nextTick()
-
+      if (!current()) return
       requestAnimationFrame(() => { if (current()) resetView() })
     }
 
@@ -159,29 +188,43 @@ async function loadProject(id: string, current: () => boolean) {
   }
 }
 
-// A planning job has no project endpoint. Watch readiness as well as the ID:
-// the directory can appear without the selection ever changing.
-watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => {
+// The same Job ID can acquire a workspace while selected. Invalidate the
+// previous generation synchronously, including fast A → B → A selections.
+watch(canvasKey, (key, _, onCleanup) => {
   selectedTask.value = null
+  planningSelected.value = false
   lifecycle.value = null
   nodes.value = []
   edges.value = []
   tasks.value = []
   lastProject = ''
+  topology = ''
   updated.value = ''
   error.value = ''
-  if (!id) return
+  if (!key) return
 
+  const stage = planning.value
+  if (stage) {
+    nodes.value = [{
+      id: stage.id, type: 'planning', position: { x: 0, y: 0 },
+      data: { jobId: stage.job.id, role: stage.role },
+      connectable: false, deletable: false, focusable: false
+    }]
+    return
+  }
+
+  const id = project.value?.id
+  if (!id || !project.value?.ready) return
   let disposed = false
   let timer: ReturnType<typeof setTimeout>
-  const current = () => !disposed && selected.value === id && !!project.value?.ready
+  const current = () => !disposed && canvasKey.value === key
   const poll = async () => {
     await loadProject(id, current)
     if (current()) timer = setTimeout(poll, 5000)
   }
   onCleanup(() => { disposed = true; clearTimeout(timer) })
   void poll()
-}, { immediate: true })
+}, { immediate: true, flush: 'sync' })
 </script>
 
 <template>
@@ -195,7 +238,7 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
         <p>真实任务依赖 · 实时状态 · 开发生命周期</p>
       </div>
 
-      <el-button v-if="project?.ready" @click="resetView">
+      <el-button v-if="canvasKey" data-testid="fit-workflow" @click="resetView">
         适应画布
       </el-button>
 
@@ -208,6 +251,8 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
 
       <el-select
         v-model="selected"
+        data-testid="workflow-project"
+        aria-label="选择项目"
         filterable
         placeholder="选择项目"
         style="width:100%"
@@ -228,7 +273,7 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
         <el-tag>{{ currentStage(lifecycle.workflow) }}</el-tag>
         <span>{{ lifecycle.workflow.completed }}/{{ lifecycle.workflow.total }} 个节点完成</span>
         <small>Thread · {{ lifecycle.workflow.thread }}</small>
-        <details v-if="lifecycle.workflow.checkpoints.length">
+        <details v-if="lifecycle.workflow.checkpoints?.length">
           <summary>最近检查点</summary>
           <p v-for="cp in lifecycle.workflow.checkpoints" :key="cp.cid">
             {{ new Date(cp.at_ms).toLocaleString() }} · 步骤 {{ cp.step }} · {{ cp.cid }}
@@ -250,7 +295,9 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
 
     </section>
 
-    <section v-if="project?.ready" class="flow-container section">
+    <section v-if="canvasKey" class="flow-container section" data-testid="workflow-canvas"
+      :class="{ 'planning-canvas': planning }" :data-mode="planning ? 'stage' : 'tasks'"
+      :data-project-id="project?.id" aria-label="Agent 工作流画布">
 
       <VueFlow
         id="project-workflow"
@@ -261,8 +308,13 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
         :nodes-connectable="false"
         :delete-key-code="null"
         fit-view-on-init
+        @nodes-initialized="resetView"
         @node-click="openTask"
       >
+
+        <template #node-planning="{ data }">
+          <PlanningNode v-if="planning && data.jobId === planning.job.id" :job="planning.job" :role="planning.role" />
+        </template>
 
         <template #node-agentTask="nodeProps">
           <AgentTaskNode :data="nodeProps.data" />
@@ -276,6 +328,7 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
         <Controls />
 
         <MiniMap
+          v-if="!planning"
           pannable
           zoomable
         />
@@ -284,9 +337,23 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
 
     </section>
 
+    <section v-if="planning && planningSelected" class="card section node-detail" data-testid="planning-detail"
+      :data-job-id="planning.job.id">
+      <h2>{{ planning.role === 'manager' ? '项目经理' : '设计师' }} Agent · 节点详情</h2>
+      <h3>{{ planning.job.title }}</h3>
+      <p>任务编号：{{ planning.job.id }}</p>
+      <p>当前状态：{{ stageName(planning.job) }}</p>
+      <p v-if="planning.job.status === 'failed'" class="red">{{ planningFailure(planning.job) }}</p>
+      <p v-if="planning.job.status === 'planning' && planning.job.planning_call">
+        调用快照：{{ planning.job.planning_call.model === 'default' ? '默认模型' : planning.job.planning_call.model }} · 已用 {{ planning.job.planning_call.elapsed_s }} 秒
+      </p>
+      <p v-if="planning.job.updated_at">更新时间：{{ planning.job.updated_at }}</p>
+    </section>
+
     <section
       v-if="selectedTask"
-      class="card section"
+      class="card section node-detail"
+      data-testid="task-detail"
     >
 
       <h2>任务详情</h2>
@@ -317,7 +384,7 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
 
       <p>
         依赖任务：
-        {{ selectedTask.dependencies.join(', ') || '无' }}
+        {{ selectedTask.dependencies?.join(', ') || '无' }}
       </p>
 
       <p>更新时间：{{ selectedTask.updated_at || '未知' }}</p>
@@ -392,7 +459,12 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
   display:flex;
   justify-content:space-between;
   align-items:center;
+  flex-wrap:wrap;
+  gap:12px;
 }
+
+.node-detail { overflow-wrap:anywhere; }
+.node-detail p { margin:8px 0; }
 
 .legend {
   display:flex;
@@ -413,6 +485,9 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
   border-radius:12px;
   overflow:hidden;
 }
+
+.planning-canvas { height:clamp(280px,39vh,370px); }
+.planning-canvas :deep(.vue-flow__controls) { display:flex; flex-direction:row; }
 
 .stages {
   display:grid;
@@ -437,4 +512,12 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
   box-shadow:0 0 15px #0005;
 }
 
+@media(max-width:650px) {
+  .workflow-header h1 { font-size:23px; }
+  .card { padding:14px; }
+  .flow-container:not(.planning-canvas) { height:clamp(340px,60vh,540px); }
+  .flow-container :deep(.vue-flow__minimap) { display:none; }
+  .legend { gap:10px; }
+  .legend small { margin-left:0; width:100%; }
+}
 </style>
