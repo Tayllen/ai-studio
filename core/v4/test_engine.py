@@ -106,7 +106,11 @@ class TestEngine:
                     origin = Path(module['project_root']) if module.get('project_suite') else source
                     names = []
                     for name in module['assigned_tests']:
-                        rel = (Path(module['project_root']) / name).relative_to(origin)
+                        file = Path(module['project_root']) / name
+                        if extra and file.is_relative_to(module['external_tests']):
+                            rel = Path('tests') / file.relative_to(module['external_tests'])
+                        else:
+                            rel = file.relative_to(origin)
                         parent = (workspace / rel).parent
                         while parent != workspace:
                             init = parent / '__init__.py'

@@ -96,7 +96,7 @@ def resolve_test_modules(project_path, modules):
                    assigned_tests=[p.as_posix() for p in files])
         if harness is not None:
             row['harness'] = harness.as_posix()
-        elif language in ('python','static_web'):
+        elif language == 'python':
             # Preserve project-relative paths and backend imports for Python contracts.
             if any(p.is_relative_to(tests) for p in files):
                 row['project_suite'] = True

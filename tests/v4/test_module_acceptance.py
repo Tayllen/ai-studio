@@ -213,3 +213,15 @@ class MultiTargetTest(unittest.TestCase):
             report=engine.build_module(self.products()['pkg'])
         self.assertEqual(report['command'],['flutter','analyze','--no-pub','lib'])
         self.assertEqual(report['verification'],'package_analysis')
+
+    def test_static_site_keeps_workdir_and_cannot_borrow_design_contract(self):
+        self.put('public/index.html')
+        self.put('design/index.html')
+        self.put('tests/design/test_prototype.py')
+        self.put('tests/public/test_index.py')
+        row, = [r for r in self.suites() if r['relative_path']=='public']
+        out = self.temp / 'site'
+        _, cwd = stage(self.manager, row, out, testing=True, extra=external_tests(row))
+        self.assertTrue((cwd / 'index.html').is_file())
+        self.assertTrue((cwd / 'tests/test_index.py').is_file())
+        self.assertFalse(list(out.rglob('test_prototype.py')))
