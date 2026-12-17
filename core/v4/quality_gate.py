@@ -6,6 +6,7 @@ from pathlib import Path
 
 from core.v4.config import ARCHIVE_LOG_DIR
 from core.v4.build_engine import BuildEngine
+from core.v4.project_detector import capability_gaps, ProjectDetector
 from core.v4.test_engine import TestEngine
 from core.v4.requirement_gate import approved_rules, evaluate
 
@@ -46,6 +47,11 @@ class QualityGate:
             "tests": None,
         }
 
+        gaps = capability_gaps(ProjectDetector(root).paths())
+        if gaps:
+            report.update(status='verification_incomplete', unsupported_targets=gaps)
+            return self.save(report, started)
+
         print(
             "\n===== 第一阶段：真实编译 =====",
             flush=True,
@@ -58,6 +64,7 @@ class QualityGate:
         if not build["success"]:
 
             report["status"] = ("environment_unavailable" if missing_environment(build)
+                                else "verification_incomplete" if build.get("unsupported") or build.get("total") == 0
                                 else "build_failed")
 
             return self.save(report, started)

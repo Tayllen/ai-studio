@@ -35,7 +35,7 @@ class DependencyManager:
             exist_ok=True,
         )
 
-    def inspect(self, project_path, language):
+    def inspect(self, project_path, language, *, project_root=None):
 
         root = Path(project_path).resolve()
 
@@ -87,6 +87,23 @@ class DependencyManager:
             digest.update(path.read_bytes())
 
             digest.update(b"\0")
+
+        if project_root is not None and language in ('flutter', 'nodejs'):
+            # Relative package paths survive staging. Invalidate cached dependencies
+            # when any reachable package's manifest/lock changes, not on source edits.
+            from core.v4.local_packages import local_packages
+            project = Path(project_root).resolve()
+            for package in local_packages(project, root, language):
+                for name in sorted(config['manifest'] + config['lockfiles']):
+                    file = package / name
+                    if file.is_symlink():
+                        raise ValueError('依赖清单不允许链接')
+                    if not file.is_file():
+                        continue
+                    if file.stat().st_size > MAX_MANIFEST_BYTES:
+                        raise ValueError('本地依赖文件过大')
+                    digest.update(file.relative_to(project).as_posix().encode() + b'\0')
+                    digest.update(file.read_bytes() + b'\0')
 
         fingerprint = digest.hexdigest()
 

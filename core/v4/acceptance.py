@@ -6,7 +6,7 @@ from core.v4.build_registry import BUILD_REGISTRY
 from core.v4.image_manager import ImageManager
 from core.v4.requirement_gate import rules_for
 from core.v4.image_registry import IMAGE_REGISTRY
-from core.v4.project_detector import PROJECT_MARKERS
+from core.v4.project_detector import PROJECT_MARKERS, capability_gaps, layout, test_tree
 from core.v4.test_registry import TEST_REGISTRY
 
 
@@ -87,7 +87,19 @@ def preflight(plan, available=None):
     available = inventory(needed) if available is None else available
     blockers = {key: available.get(key, "未配置") for key in sorted(needed)
                 if available.get(key) != "installed"}
-    names = {PurePosixPath(f).name for t in plan["tasks"] for f in t["deliverables"]}
+    paths = {PurePosixPath(f) for t in plan["tasks"] for f in t["deliverables"]}
+    names = {p.name for p in paths if not test_tree(p.parent)}
+    modules = layout(paths)
+    blockers.update(capability_gaps(paths))
+    for module in modules:
+        if module['kind'] == 'flutter_native':
+            blockers.setdefault('native', 'Flutter 应用缺少 Web 入口；此环境不支持原生构建')
+    for path in sorted(paths):
+        if path.name == 'pubspec.yaml' and path.with_name('pubspec.lock') not in paths:
+            blockers.setdefault('flutter', 'Flutter 应用、共享包及测试工程需分别提供 pubspec.lock')
+    targets = str(plan.get('targets') or '').lower()
+    if any(k in targets for k in ('wechat_mini', 'miniprogram', 'mini_program', 'miniapp', '小程序')):
+        blockers.setdefault('mini_program', '缺少微信小程序专用验收环境')
     if "nodejs" in needed and "package.json" not in names:
         blockers.setdefault("nodejs", "计划缺少 package.json")
     if "flutter" in needed and "pubspec.yaml" not in names:
@@ -104,7 +116,7 @@ def preflight(plan, available=None):
     if "flutter" in needed and any(s in str([plan.get(k) for k in ("platforms", "targets", "frontend")]).lower()
                                    for s in ("android", "ios")):
         blockers["native"] = "当前 Flutter 仅可验收 Web，不等同于原生安装包"
-    return {"stacks": sorted(needed), "blockers": blockers,
+    return {"stacks": sorted(needed), "blockers": blockers, "modules": modules,
             "dependencies": "生成后按锁文件和本地离线缓存校验，未验证前不保证可交付"}
 
 

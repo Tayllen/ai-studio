@@ -103,7 +103,8 @@ function planningPath(value: unknown) {
 const stackLabels = new Map([
   ['nodejs', 'Node.js'], ['java_gradle', 'Gradle'], ['flutter', 'Flutter Web'],
   ['java_maven', 'Maven'], ['python', 'Python'], ['go', 'Go'], ['php', 'PHP'], ['rust', 'Rust'],
-  ['static_web', '静态网站'], ['native', '原生应用']
+  ['static_web', '静态网站'], ['native', '原生应用'],
+  ['mini_program', '微信小程序'], ['device', 'Flutter 设备集成测试']
 ])
 function environmentFailure(acceptance: unknown) {
   const blockers = acceptance && typeof acceptance === 'object' && !Array.isArray(acceptance) &&
@@ -113,7 +114,9 @@ function environmentFailure(acceptance: unknown) {
     // Iterate the fixed vocabulary, never the (possibly huge) map or its values.
     for (const [key, label] of stackLabels) if (Object.hasOwn(blockers, key)) stacks.push(label)
   }
-  return stacks.length ? `以下验收环境未就绪：${stacks.join('、')}。请核对项目配置和离线依赖。`
+  const needsNative = stacks.some(label => ['原生应用', '微信小程序', 'Flutter 设备集成测试'].includes(label))
+  const advice = needsNative ? '需要独立的原生或设备验收，Web 编译不能替代。' : '请核对项目配置和离线依赖。'
+  return stacks.length ? `以下验收环境未就绪：${stacks.join('、')}。${advice}`
     : '本地镜像或离线依赖未就绪，请查看验收详情。'
 }
 

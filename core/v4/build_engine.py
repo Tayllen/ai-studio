@@ -1,3 +1,4 @@
+from core.v4.module_workspace import in_module, stage
 from core.v4.diagnostics_engine import DiagnosticsEngine
 import json
 import uuid
@@ -48,6 +49,7 @@ class BuildEngine:
             "language": language,
             "source": str(source),
             "relative_path": module["relative_path"],
+            "kind": module.get("kind", "application"),
             "status": "pending",
             "success": False,
             "verification": config.get("verification"),
@@ -61,6 +63,10 @@ class BuildEngine:
                 "该语言的完整构建环境尚未启用"
             )
 
+            return report
+
+        if module.get('kind') == 'flutter_native':
+            report.update(status='unsupported', error='缺少 Flutter Web 入口，不能替代原生构建')
             return report
 
         try:
@@ -83,15 +89,13 @@ class BuildEngine:
                 .prepare_workspace(task_id)
             )
 
-            copied = self.workspace.copy_project(
-                source,
-                workspace,
-            )
-
-            if not copied["files"]:
-                raise RuntimeError("构建工作区没有源文件")
-
-            command = config["command"]
+            copied, cwd = stage(self.workspace, module, workspace)
+            command = config['command']
+            if language == 'flutter' and module.get('kind') == 'package':
+                if not any((cwd / 'lib').rglob('*.dart')):
+                    raise Unavailable('Flutter 共享包缺少可分析的 lib 源码')
+                command = ['flutter', 'analyze', '--no-pub', 'lib']
+                report['verification'] = 'package_analysis'
 
             # PHP lint：发现任何语法错误立即返回失败
             if language == "php":
@@ -124,7 +128,8 @@ class BuildEngine:
                     *command,
                 ]
 
-            command = prepare_command(language, workspace, image["id"], command)
+            command = prepare_command(language, cwd, image['id'], command, sandbox_root=workspace)
+            command = in_module(command, workspace, cwd)
             result = self.executor.execute(
                 task_id=task_id,
                 image=image["image"],

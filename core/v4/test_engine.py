@@ -1,3 +1,4 @@
+from core.v4.module_workspace import in_module, stage
 from core.v4.test_scope import resolve_test_modules, external_tests, copy_external_tests
 import json
 import time
@@ -50,6 +51,7 @@ class TestEngine:
             "language": language,
             "source": str(source),
             "relative_path": module["relative_path"],
+            "kind": module.get("kind", "application"),
             "success": False,
             "status": "pending",
         }
@@ -60,20 +62,19 @@ class TestEngine:
 
             return report
 
-        files = self.detector.detect(
-            source,
-            language,
-        )
-
-        if module.get("separate_web_tests"):
-            files = [name for name in files if not name.startswith("tests/frontend/")]
+        report['suite'] = module.get('suite', 'unit')
+        if module.get('harness'):
+            report['harness'] = module['harness']
         extra = external_tests(module)
-        report["test_files"] = files + ["external/" + name for name in extra]
-
-        if not files and not extra:
-
-            report["status"] = "no_tests"
-
+        if 'assigned_tests' in module:
+            report['test_files'] = module['assigned_tests']
+        else:
+            report['test_files'] = self.detector.detect(source, language) + ['external/' + p for p in extra]
+        if module.get('unavailable'):
+            report.update(status='unverified', error=module['unavailable'])
+            return report
+        if not report['test_files']:
+            report['status'] = 'no_tests'
             return report
 
         try:
@@ -95,41 +96,31 @@ class TestEngine:
                 .prepare_workspace(task_id)
             )
 
-            self.workspace.copy_project(
-                source,
-                workspace,
-            )
-
-            copy_external_tests(module, extra, workspace)
+            _, cwd = stage(self.workspace, module, workspace, testing=True, extra=extra)
             command = config["command"]
 
             if runner == "python":
-                # Unittest in Python 3.13 needs packages for nested discovery.
-                for test_file in (workspace / "tests").rglob("test*.py"):
-                    if module.get("separate_web_tests") and test_file.is_relative_to(workspace / "tests/frontend"):
-                        continue
-                    parent = test_file.parent
-                    while parent != workspace / "tests":
-                        (parent / "__init__.py").touch(exist_ok=True)
-                        parent = parent.parent
+                # An explicit file list prevents nested discovery from skipping one
+                # scope or letting an unrelated package's tests satisfy this one.
+                if module.get('assigned_tests'):
+                    origin = Path(module['project_root']) if module.get('project_suite') else source
+                    names = []
+                    for name in module['assigned_tests']:
+                        rel = (Path(module['project_root']) / name).relative_to(origin)
+                        parent = (workspace / rel).parent
+                        while parent != workspace:
+                            init = parent / '__init__.py'
+                            if not init.exists():
+                                init.touch(exist_ok=False)
+                            parent = parent.parent
+                        names.append('./' + rel.as_posix())
+                    command = ['python', '-m', 'unittest', '-v', *names]
+                else:
+                    start = 'tests' if (workspace / 'tests').is_dir() else '.'
+                    command = ['python', '-m', 'unittest', 'discover', '-s', start, '-p', 'test*.py', '-v']
 
-                start = "tests" if (workspace / "tests").is_dir() else "."
-                if module.get("separate_web_tests") and (workspace / "tests/frontend").is_dir():
-                    # Move other modules' contracts outside unittest discovery, in the sandbox only.
-                    (workspace / "tests/frontend").rename(workspace / ".studio-web-contracts")
-                command = [
-                    "python",
-                    "-m",
-                    "unittest",
-                    "discover",
-                    "-s",
-                    start,
-                    "-p",
-                    "test*.py",
-                    "-v",
-                ]
-
-            command = prepare_command(language, workspace, image["id"], command, testing=True)
+            command = prepare_command(language, cwd, image['id'], command, testing=True, sandbox_root=workspace)
+            command = in_module(command, workspace, cwd)
             result = self.executor.execute(
                 task_id=task_id,
                 image=image["image"],
@@ -253,7 +244,7 @@ class TestEngine:
         reports = []
 
         for module in modules:
-            boundary('testing', 'test:' + module['language'] + ':' + module['relative_path'])
+            boundary('testing', 'test:' + module['language'] + ':' + module['relative_path'] + ':' + module.get('suite', 'unit'))
 
             print(
                 "[测试模块]",

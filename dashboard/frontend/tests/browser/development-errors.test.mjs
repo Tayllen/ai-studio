@@ -81,7 +81,7 @@ const details = [
   {plan:review,requirement:'合成需求',result:null,error:null},
   {plan:null,result:null,error:pathError,requirement:longText},
   {plan:review,error:`/private/${hidden}`,result:{status:'environment_unavailable',acceptance:{
-    stacks:['rust'],blockers:{java_gradle:hidden,nodejs:`/private/${hidden}`,flutter:'<inject>',[hidden]:true}}}},
+    stacks:['rust'],blockers:{java_gradle:hidden,nodejs:`/private/${hidden}`,flutter:'<inject>',native:hidden,mini_program:hidden,device:hidden,[hidden]:true}}}},
   {plan:null,result:null,error:conflictError,requirement:longText}
 ]
 
@@ -169,6 +169,7 @@ test('Development details: bounded failure before workflow, requirement and plan
   }
   await open(6); await reason.filter({hasText:'Node.js'}).waitFor(); await noRaw()
   assert.match(await reason.innerText(), /环境未就绪.*Node\.js、Gradle、Flutter Web/)
+  assert.match(await reason.innerText(), /原生应用、微信小程序、Flutter 设备集成测试.*Web 编译不能替代/)
   assert.doesNotMatch(await reason.innerText(), /inject|Rust|交付路径|\.env/)
   assert.equal(await item.count(),0)
   delay = true; await open(0); await held.promise; await open(4)

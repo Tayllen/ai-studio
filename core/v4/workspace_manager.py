@@ -61,7 +61,7 @@ class WorkspaceManager:
     def fingerprint(hashes):
         return hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    def copy_project(self, source, destination):
+    def copy_project(self, source, destination, *, include=None):
         source = Path(source).resolve()
         destination = Path(destination).resolve()
         if destination.is_relative_to(source) or source.is_relative_to(destination):
@@ -69,6 +69,10 @@ class WorkspaceManager:
         destination.mkdir(parents=True, exist_ok=True)
         total = count = 0
         for path, relative, size in self.files(source):
+            if include is not None and not include(relative):
+                continue
+            if path.stat().st_nlink != 1 or path.resolve() != path:
+                raise PermissionError('工作区不接受链接源文件')
             target = destination / relative
             if target.resolve() != target or target.is_symlink():
                 raise PermissionError("工作区包含链接")

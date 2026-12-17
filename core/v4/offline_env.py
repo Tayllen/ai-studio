@@ -94,10 +94,10 @@ def _python_wheels(workspace, image_id, target):
     return True
 
 
-def prepare_command(language, workspace, image_id, command, *, testing=False):
+def prepare_command(language, workspace, image_id, command, *, testing=False, sandbox_root=None):
     if language not in ENV and not (testing and language in ("python", "static_web")):
         return command
-    target = workspace / ".studio-deps"
+    target = (sandbox_root or workspace) / ".studio-deps"
     if target.exists() or target.is_symlink():
         raise Unavailable("项目占用离线缓存保留目录")
     target.mkdir()
@@ -112,7 +112,7 @@ export PATH=/tmp/verify-env/bin:$PATH
 python -I -m pip --isolated --disable-pip-version-check install --no-cache-dir --no-index --only-binary=:all: --find-links=/workspace/.studio-deps -r /workspace/.studio-deps/pinned.txt
 python -I -m pip check'''
         else:
-            info = DependencyManager().inspect(workspace, language)
+            info = DependencyManager().inspect(workspace, language, project_root=sandbox_root)
             cache = Path(info["cache_path"])
             cached = cache.exists() or cache.is_symlink()
             if cached:
