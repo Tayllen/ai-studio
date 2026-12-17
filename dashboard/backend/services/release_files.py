@@ -7,8 +7,8 @@ import stat
 import unicodedata
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime
-from pathlib import Path
 
+from core.v4.file_policy import MAX_TEMPLATE_BYTES, is_env_template, safe_source_path, valid_env_template
 from core.v4.workspace_manager import MAX_FILE_BYTES, MAX_FILES, MAX_PROJECT_BYTES, WorkspaceManager
 from core.v4.requirement_gate import MAX_REQUIREMENT_BYTES, REQUIREMENT, rules_for, valid_proof
 
@@ -59,20 +59,9 @@ def _safe_path(name, *, legacy_empty_lock=False):
     _require(isinstance(name, str) and 0 < len(name) <= 1024 and name.isprintable())
     if legacy_empty_lock and name == 'source/.v3.lock':
         return
-    parts = name.split('/')
-    _require(len(parts) <= 32 and (name in ('DELIVERY.md', REPORT) or
-                                  (len(parts) >= 2 and parts[0] == 'source')), '非交付文件')
-    for part in parts:
-        lowered = part.casefold()
-        _require(0 < len(part) <= 255 and part not in ('.', '..') and not part.endswith((' ', '.'))
-                 and not re.search(r'[\\:<>"|?*]', part)
-                 and not re.fullmatch(r'(?i)(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?', part)
-                 and not WorkspaceManager().ignored(Path(lowered))
-                 and not lowered.endswith(('.db-wal', '.db-shm', '.db-journal', '.sqlite-wal', '.sqlite-shm',
-                                             '.sqlite3-wal', '.sqlite3-shm'))
-                 and lowered not in {'.netrc', '_netrc', '.aws', '.gnupg', '.git-credentials', '.pgpass',
-                                     'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'control.key'},
-                 '清单包含禁止导出的路径')
+    if name in ('DELIVERY.md', REPORT):
+        return
+    _require(name.startswith('source/') and safe_source_path(name[7:]), '清单包含禁止导出的路径')
 
 
 @contextmanager
@@ -143,6 +132,11 @@ def _inventory(root, budget=None):
                 name = prefix + entry.name
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
+                    # Empty directories have no manifest entry. An allowed template
+                    # basename must never act as a directory, even an empty one.
+                    if name.startswith('source/'):
+                        _require(safe_source_path(name[7:]) and not is_env_template(name[7:]),
+                                 '归档包含禁止导出的目录')
                     with _directory(fd, entry.name) as child:
                         walk(child, name + '/', depth + 1)
                 else:
@@ -189,6 +183,8 @@ class ReleaseFiles:
                      isinstance(digest, str) and DIGEST.fullmatch(digest))
             self.total_bytes += size
             if name.startswith('source/'):
+                if is_env_template(name[7:]):
+                    _require(0 < size <= MAX_TEMPLATE_BYTES, '环境模板大小无效')
                 hashes[name[7:]] = digest
         for alias in aliases:
             parts = alias.split('/')
@@ -258,6 +254,18 @@ class ReleaseFiles:
         content = bytearray()
         for item in self.files:
             name, expected_size = item['path'], item['bytes']
+            if name.startswith('source/') and is_env_template(name[7:]):
+                # A consistent manifest is not proof of safe template contents.
+                # Validate and export the very same bounded bytes, with no reopen.
+                raw = _read(self.fd, name, MAX_TEMPLATE_BYTES)
+                _require(len(raw) == expected_size and hashlib.sha256(raw).hexdigest() == item['sha256'],
+                         '环境模板校验不符')
+                _require(valid_env_template(raw), '环境模板内容不符合安全要求')
+                if archive is not None:
+                    archive.writestr(name, raw)
+                if preview == name:
+                    content.extend(raw)
+                continue
             digest, count = hashlib.sha256(), 0
             sink = archive.open(name, 'w') if archive is not None else nullcontext()
             with _file(self.fd, name, MAX_FILE_BYTES) as src, sink as out:

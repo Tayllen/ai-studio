@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 from core.v3.validator import safe_path
+from core.v4.file_policy import is_env_template, read_env_template, safe_source_path
 from core.v4.design_review import load_approved, encode
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -115,20 +116,23 @@ class ContextManager:
 
         for filename in dict.fromkeys(files):
 
+            if not safe_source_path(filename):
+                raise PermissionError('不允许读取此依赖文件')
             path = safe_path(
                 self.root,
                 filename
             )
 
+            if path != self.root.resolve() / filename:
+                raise PermissionError('禁止通过链接读取依赖')
             if not path.is_file():
                 continue
 
-            with path.open(
-                encoding="utf-8"
-            ) as f:
-                content = f.read(
-                    self.max_file_chars + 1
-                )
+            if is_env_template(filename):
+                content = read_env_template(path).decode('ascii')
+            else:
+                with path.open(encoding='utf-8') as f:
+                    content = f.read(self.max_file_chars + 1)
 
             truncated = (
                 len(content) > self.max_file_chars

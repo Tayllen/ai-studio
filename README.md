@@ -103,10 +103,12 @@
 
 `PROJECT_ID` 为 `workspace/` 下的项目目录名。CLI 只在指定 `--retry-failed` 时重试失败/阻塞任务，Worker 仍沿用已审批队列的重试规则。正常开发、重试及可修复的代码失败可能调用模型。离线指构建/测试容器禁网，不是说规划与开发不使用模型。
 
-- `integrity_failed`：查看 `issues` 和 `affected_tasks`（包括传递下游）。任务的 `result.deliverable_sha256` 基于文件原始字节。优先从可信备份恢复。不要删除任务库来绕过检查。
+- `integrity_failed`：在「开发任务 → 详情」按任务、文件和原因核查 `issues`。`affected_tasks` 已含传递下游，不代表这些任务的文件都坏了。`unsafe_path` 表示路径未通过安全检查，即使首次开发、文件尚未生成也可能出现；`unsafe_template` 表示模板不符合空值规则。`missing` / `modified` 才表示文件缺失或与原始字节 SHA256 不符。优先从可信备份恢复，不要删除任务库来绕过检查。
+- 规划保存前检查全部交付路径、任务目录及文件名冲突。生成、工作区复制、归档及下载使用同一文件策略。配置示例仅允许名为 `.env.example` 的普通文件（不能是目录或链接），上限 16 KiB，ASCII、LF 或 CRLF，至少一行 `KEY=`，可有空行。变量名须匹配 `[A-Za-z_][A-Za-z0-9_]{0,63}` 且不重复；不要填写值、注释或插值。真实 `.env`、`.env.local`、`.env.production` 等仍禁止交付。
+- 若旧版仅因合法 `.env.example` 路径被拦，修复生效后无需改名、重做规划或重签设计。先核对验收环境；Dashboard 的开发重试只回到「待启动开发」，仍需本人再次授权启动。通过路径检查不代表独立的镜像、依赖和测试检查也会通过。
 - `--accept-existing` 仅用于逐一审核过的**已完成**文件，包括旧项目无哈希记录。只接受本次检查到的精确内容，强制重验，通过后才更新基线；不会强制重复发布。缺失、非法空文件、链接、损坏的记录不能直接确认。未完成任务如有残留文件，先手工备份并移出目标路径再恢复。
 - `environment_unavailable`：检查 `acceptance.blockers`、构建/测试报告中的镜像、依赖清单及本地缓存。`verification_incomplete`：补充可执行测试或可解析的测试结果。两者都不应靠 AI 改业务代码解决。普通代码失败可进入修复，改后再次构建、测试；回滚发现外部变更会保留现场。断电时不保证跨文件和 SQLite 的原子事务，恢复检查会拦住不一致的内容。
-- 默认依据项目 ID、验收策略命名空间（`v41` 或显式门槛的 `v44`）、可交付相对路径及文件 SHA256 的稳定指纹识别同一版本。包括 `docs/`、源码、依赖清单及测试；忽略任务库、运行锁、日志、常见凭据、依赖及构建缓存和链接，完整清单见 `WorkspaceManager`。不要把密钥写入源码或需求文档。
+- 默认依据项目 ID、验收策略命名空间（`v41` 或显式门槛的 `v44`）、可交付相对路径及文件 SHA256 的稳定指纹识别同一版本。包括 `docs/`、源码、依赖清单及测试；忽略任务库、运行锁、日志、常见凭据、依赖及构建缓存和链接，过滤规则见 `core/v4/file_policy.py` 和 `WorkspaceManager`。不要把密钥写入源码或需求文档。
 - 普通恢复先验证任务文件，再校验已交付清单、源文件指纹与验收摘要；验证成功可在缺少镜像时复用，不再构建、修复或另建版本。损坏的同指纹版本会阻断，先保留现场并手工检查；不要覆盖历史产物。旧 V4 随机版本保留，不当作可复用证据。首次通过后建立 `release_<策略>_<指纹>`；`--new-release` 强制重验，同指纹已存在时另建带随机后缀的版本，普通恢复仍指向标准版本。更换工具链后若要重新验收，请显式重发。
 - 产物位于 `/mnt/e/AI-Agent/artifacts/<项目>/release_*/`，含 `source/`、`reports/repair_report.json`、`manifest.json` 及 `DELIVERY.md`。这是**源代码交付**，不是生产部署或原生安装包。SHA256 用于检测不一致，不是对抗可重写全部文件者的数字签名。常驻 Worker 需另行获准并在空闲时重启才能加载新代码。
 
@@ -132,7 +134,7 @@
 
 ```sh
 export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
-PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures test_model_concurrency test_unittest_evidence test_requirement_gate
+PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures test_model_concurrency test_unittest_evidence test_requirement_gate test_manager_planning test_planning_process test_design_document test_design_storage test_design_workflow test_env_templates
 .venv/bin/python -B -m dashboard.backend.tests.test_job_store
 .venv/bin/python -B -m tests.v4.test_project_detector
 # Dashboard 的 FastAPI 和 Worker 的 LangGraph 分属不同虚拟环境

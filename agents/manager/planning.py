@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 from core.v4.model_limiter import LimitedModelRouter
+from core.v4.dependency_manager import validate_tasks
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -102,7 +103,9 @@ tests/test_api.py，而不是backend/tests/。
 不要分配给无权限的Agent写入docs目录。
 
 输出前检查所有任务的角色和交付路径，
-确保严格符合上述权限。
+确保严格符合上述权限。交付路径必须是规范相对路径，不得有大小写或目录冲突。
+禁止交付密钥、运行数据库、缓存、构建输出或依赖目录。
+.env 和 .env.* 均禁止交付，唯一例外是 .env.example 空值模板，逐行 KEY=，不写值或注释。
 
 允许的任务角色：
 designer, frontend_app, frontend_web,
@@ -136,6 +139,7 @@ Flutter 提供 pubspec.yaml 和 pubspec.lock，只支持 Web 离线验收，不�
                 content = "\n".join(lines[1:-1])
 
         plan = json.loads(content)
+        self.validate(plan)
 
         log_dir = ROOT / "logs"
         log_dir.mkdir(exist_ok=True)
@@ -149,8 +153,6 @@ Flutter 提供 pubspec.yaml 和 pubspec.lock，只支持 Web 离线验收，不�
             encoding="utf-8"
         )
 
-        self.validate(plan)
-
         return plan
 
     def validate(self, plan):
@@ -163,77 +165,5 @@ Flutter 提供 pubspec.yaml 和 pubspec.lock，只支持 Web 离线验收，不�
         if not isinstance(tasks, list) or not tasks:
             raise ValueError("没有有效开发任务")
 
-        scopes = {
-            "designer": "design/",
-            "frontend_app": "frontend/app/",
-            "frontend_web": "frontend/web/",
-            "frontend_h5": "frontend/h5/",
-            "frontend_admin": "frontend/admin/",
-            "backend": "backend/",
-            "tester": "tests/"
-        }
-
-        ids = [task["id"] for task in tasks]
-
-        if len(ids) != len(set(ids)):
-            raise ValueError("任务ID重复")
-
-        files = set()
-
-        for task in tasks:
-
-            role = task["role"]
-
-            if role not in scopes:
-                raise ValueError("非法任务角色")
-
-            if not task["deliverables"]:
-                raise ValueError("任务缺少交付物")
-
-            for filename in task["deliverables"]:
-
-                path = Path(filename)
-
-                if path.is_absolute() or ".." in path.parts:
-                    raise ValueError("非法交付路径")
-
-                filename = path.as_posix()
-
-                if not filename.startswith(scopes[role]):
-                    raise ValueError(
-                        f"任务 {task['id']} 权限冲突: "
-                        f"角色={role}, "
-                        f"文件={filename}, "
-                        f"允许目录={scopes[role]}"
-                    )
-
-                if filename in files:
-                    raise ValueError("交付文件责任重复")
-
-                files.add(filename)
-
-            if not set(task["dependencies"]) <= set(ids):
-                raise ValueError("任务依赖不存在")
-
-        remaining = {
-            t["id"]: set(t["dependencies"])
-            for t in tasks
-        }
-
-        while remaining:
-
-            ready = [
-                key for key, deps in remaining.items()
-                if not deps
-            ]
-
-            if not ready:
-                raise ValueError("任务存在循环依赖")
-
-            for key in ready:
-                remaining.pop(key)
-
-            for deps in remaining.values():
-                deps.difference_update(ready)
-
-        return True
+        # Planning and execution must accept exactly the same deliverables.
+        return validate_tasks(tasks)

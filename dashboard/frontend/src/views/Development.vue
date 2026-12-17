@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Rocket, Plus, ClipboardList } from 'lucide-vue-next'
 import { api } from '../services/api'
+import { jobFailure, publicFailure, taskId } from '../utils/jobFailure'
 import { rememberSubmitted, useMonitorProjects } from '../services/monitorProjects'
 
 const emit = defineEmits<{ 'open-design': [jobId: string] }>()
@@ -12,6 +13,8 @@ const title = ref('')
 const requirement = ref('')
 const jobs = ref<any[]>([])
 const detail = ref<any>(null)
+const detailPanel = ref<HTMLElement | null>(null)
+const failure = computed(() => jobFailure(detail.value))
 const submitting = ref(false)
 const starting = ref('')
 const dialog = ref(false)
@@ -92,10 +95,12 @@ function closeStream() {
 }
 
 function nodeIssues(run: any): string[] {
-  return (run?.nodes || []).filter((node: any) => node.issue).map((node: any) => {
+  if (!Array.isArray(run?.nodes)) return []
+  const position = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n > 0 && n < 10000000
+  return run.nodes.slice(0, 100).filter((node: any) => node?.issue).map((node: any) => {
     const { message, line, column } = node.issue
-    const where = (line ? ` · 第 ${line} 行` : '') + (column ? `，第 ${column} 列` : '')
-    return `${node.id} · ${message}${where}`
+    const where = position(line) ? ` · 第 ${line} 行` + (position(column) ? `，第 ${column} 列` : '') : ''
+    return `${taskId(node.id) ?? '未知任务'} · ${publicFailure(message) || '节点执行失败，请查看本地运行记录。'}${where}`
   })
 }
 
@@ -184,8 +189,12 @@ async function post(path: string, body?: unknown) {
     body: body === undefined ? undefined : JSON.stringify(body)
   })
   if (!response.ok) {
-    const data = await response.json().catch(() => null)
-    throw new Error(typeof data?.detail === 'string' ? data.detail : '操作失败')
+    // Never put an API error body or a thrown exception into a toast.
+    const message = response.status === 409
+      ? (path === '/api/jobs' ? '项目队列已满' : '任务状态已变化或队列已满，请刷新后核对。')
+      : [400, 422].includes(response.status) ? '请检查提交的项目参数。' : '操作失败，请检查权限和任务状态。'
+    ElMessage.error(message)
+    return null
   }
   return response.json()
 }
@@ -279,9 +288,9 @@ async function submit() {
 
     ElMessage.success('已提交需求，等待项目经理规划')
 
-  } catch (e) {
+  } catch {
 
-    ElMessage.error(String(e))
+    ElMessage.error('提交结果暂时未知，请刷新任务列表核对。')
 
   } finally {
 
@@ -302,6 +311,10 @@ async function openDetail(row: any) {
     if (version !== selectionVersion || stopped) return
     if (data.id !== row.id) throw new Error('Job mismatch')
     detail.value = data
+    // Only a deliberate click may move the viewport; polling must not jump.
+    if (failure.value) void nextTick(() => {
+      if (!stopped && version === selectionVersion && failure.value) detailPanel.value?.scrollIntoView({ block: 'start' })
+    })
     await monitor(data)
 
   } catch {
@@ -360,9 +373,9 @@ async function action(job: any, name: 'approve' | keyof typeof confirmations) {
     applyUpdate(updated)
     ElMessage.success(updated.status === 'awaiting_start' ? '待启动开发，请核对后单独授权启动' : '操作成功')
 
-  } catch (e) {
+  } catch {
 
-    ElMessage.error(String(e))
+    if (!stopped && version === selectionVersion) ElMessage.error('操作结果暂时未知，请刷新任务列表核对。')
 
   }
 }
@@ -394,7 +407,7 @@ onUnmounted(() => {
 
     </header>
 
-    <el-alert
+    <el-alert v-if="!failure"
       title="提交需求后生成规划。有界面的项目还需预览并确认设计。确认不会自动开工，只有点击「启动开发」时才需要操作密钥。"
       type="info"
       :closable="false"
@@ -501,7 +514,7 @@ onUnmounted(() => {
 
     </section>
 
-    <section v-if="detail" class="card section job-detail">
+    <section v-if="detail" ref="detailPanel" class="card section job-detail">
 
       <h2>项目详情</h2>
 
@@ -514,13 +527,35 @@ onUnmounted(() => {
         {{ states[detail.status] || detail.status }}
       </p>
 
-      <div v-if="detail.status === 'awaiting_start'" class="design-review">
+      <section v-if="failure" :key="detail.id" class="failure-panel" role="alert" aria-labelledby="job-failure-title"
+        data-testid="job-failure">
+        <h3 id="job-failure-title">{{ failure.title }}</h3>
+        <div v-if="failure.integrity" data-testid="integrity-failure">
+          <div class="impact">
+            <span>直接问题 <strong data-count="issues">{{ failure.integrity.count ?? '—' }}</strong> 项</span>
+            <span>直接涉及 <strong data-count="direct">{{ failure.integrity.direct ?? '—' }}</strong> 个任务</span>
+            <span>总影响（含下游） <strong data-count="affected">{{ failure.integrity.total ?? '—' }}</strong> 个任务</span>
+          </div>
+          <ul v-if="failure.integrity.rows.length" aria-label="直接问题明细" tabindex="0">
+            <li v-for="(issue, index) in failure.integrity.rows" :key="index" data-testid="integrity-issue">
+              <code class="task-id">{{ issue.task }}</code>
+              <code class="file-path">{{ issue.file }}</code>
+              <span>{{ issue.reason }}</span>
+            </li>
+          </ul>
+          <p v-else>未取得可用的问题明细，请按任务编号查看本地检查记录。</p>
+          <p v-if="failure.integrity.truncated">仅显示前 {{ failure.integrity.rows.length }} 项，其余请查看本地检查记录。</p>
+          <p v-if="failure.integrity.rows.length">请先核对上述问题，再决定是否手动重试。下游任务计入总影响，不代表其文件也有问题。</p>
+        </div>
+        <p v-else data-testid="failure-reason">{{ failure.message }}</p>
+      </section>
+      <div v-else-if="detail.status === 'awaiting_start'" class="design-review">
         <el-alert title="待启动开发" type="warning" :closable="false"
           :description="needsDesignReview(detail.plan) ? '规划与设计已确认。授权启动后才会执行开发任务。' : '规划已确认。授权启动后才会执行开发任务。'" />
         <el-button type="primary" :loading="starting === detail.id" :disabled="!!starting"
           @click="startDevelopment(detail)"><Rocket :size="16" />启动开发</el-button>
       </div>
-      <div v-else-if="needsDesignReview(detail.plan) || designStages.includes(detail.status)" class="design-review">
+      <div v-else-if="(detail.status === 'awaiting_approval' && needsDesignReview(detail.plan)) || designStages.includes(detail.status)" class="design-review">
         <el-alert
           :title="detail.status === 'awaiting_design' ? '原型已生成，请前往设计中心确认' : '视觉方案确认流程'"
           :description="designFlow"
@@ -540,9 +575,11 @@ onUnmounted(() => {
         </div>
         <el-progress :percentage="Math.floor(100 * workflow.completed / Math.max(1,workflow.total))" />
         <p class="thread">Thread · {{ workflow.thread }}</p>
-        <el-alert v-if="workflow.status === 'generation_failed'" type="error" :closable="false"
-          title="代码生成失败，本轮尚未执行构建和测试。重试会重新校验已完成文件。" />
-        <p v-for="reason in nodeIssues(workflow)" :key="reason" class="red">{{ reason }}</p>
+        <template v-if="!failure?.integrity">
+          <el-alert v-if="workflow.status === 'generation_failed' && !failure" type="error" :closable="false"
+            title="代码生成失败，本轮尚未执行构建和测试。重试会重新校验已完成文件。" />
+          <p v-for="(reason, i) in nodeIssues(workflow)" :key="i" class="red">{{ reason }}</p>
+        </template>
         <el-table :data="workflow.nodes" max-height="380" size="small">
           <el-table-column prop="id" label="节点" min-width="100" />
           <el-table-column prop="role" label="角色" min-width="120" />
@@ -589,7 +626,8 @@ onUnmounted(() => {
         ? JSON.stringify(detail.plan, null, 2)
         : '尚未生成开发方案' }}</pre>
 
-      <template v-if="detail.result">
+      <!-- The bounded failure panel replaces the raw diagnostic payload. -->
+      <template v-if="!failure && detail.result && detail.result.status !== 'integrity_failed'">
 
         <h3>执行结果</h3>
 
@@ -599,10 +637,6 @@ onUnmounted(() => {
 
       <p v-if="detail.project_id">
         关联项目：{{ detail.project_id }}
-      </p>
-
-      <p v-if="detail.error" class="red">
-        {{ detail.error }}
       </p>
 
     </section>
@@ -682,7 +716,26 @@ onUnmounted(() => {
   margin-bottom:25px;
 }
 
-.job-detail { overflow-wrap:anywhere; }
+.job-detail { overflow-wrap:anywhere; scroll-margin-top:16px; }
+.failure-panel { padding:16px; margin:16px 0 22px; border:1px solid #773b4a; border-left:4px solid #fb8392;
+  border-radius:10px; background:#251922; line-height:1.6; }
+.failure-panel h3 { margin:0; font-size:16px; color:#ffb3bb; }
+.failure-panel p { margin:8px 0 0; color:#e7cdd4; }
+.failure-panel [data-testid='failure-reason'] { color:#f6e6eb; font-size:14px; }
+.impact { display:flex; flex-wrap:wrap; gap:4px 20px; margin:8px 0 12px; font-size:13px; color:#eccbd2; }
+.impact strong { color:#fff; font-size:16px; font-variant-numeric:tabular-nums; }
+.failure-panel ul { margin:0; padding:0 12px; border-radius:8px; background:#171622; list-style:none;
+  max-height:min(42vh,380px); overflow:auto; scrollbar-color:#715063 transparent; }
+.failure-panel ul:focus-visible { outline:2px solid #88b6ff; outline-offset:2px; }
+.failure-panel li { display:grid; grid-template-columns:minmax(60px, 1fr) minmax(0, 2fr) minmax(0, 3fr);
+  align-items:baseline; gap:4px 14px; padding:12px 0; font-size:14px; color:#f0e4eb; }
+.failure-panel li + li { border-top:1px solid #3f2d3b; }
+.failure-panel code { font:13px/1.65 ui-monospace, monospace; color:#b3d5ff; }
+.failure-panel .task-id { color:#ffb3bb; font-weight:600; }
+@media (max-width:980px) {
+  .failure-panel { padding:12px; }
+  .failure-panel li { grid-template-columns:minmax(0,1fr); }
+}
 .design-review, .design-actions { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
 .design-review { margin:16px 0; }
 .design-review .el-alert { flex:1 1 340px; min-width:0; }

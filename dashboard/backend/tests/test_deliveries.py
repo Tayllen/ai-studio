@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import threading
 import unittest
 import zipfile
@@ -14,8 +15,9 @@ import httpx
 from fastapi import FastAPI
 
 from core.v4 import artifact_manager
+from core.v4.workspace_manager import WorkspaceManager
 from dashboard.backend import settings
-from dashboard.backend.services import job_store
+from dashboard.backend.services import job_store, release_files
 from dashboard.backend.services.release_files import MAX_PREVIEW, MANIFEST, REPORT
 
 
@@ -293,3 +295,142 @@ class Deliveries(unittest.IsolatedAsyncioTestCase):
         result = (await self.client.get('/api/deliveries')).json()
         self.assertEqual(result['releases'], [])
         self.assertIsNone(result['summary']['success_rate'])
+
+    def template_archive(self, files, *, legacy=False):
+        """Build a self-consistent, untrusted archive without the producer's input filter."""
+        original = Path(self.release['delivery_path'])
+        manifest = json.loads((original / MANIFEST).read_bytes())
+        report = json.loads((original / REPORT).read_bytes())
+        entries = manifest['files']
+        for path, raw in files.items():
+            entries.append(dict(path='source/' + path, bytes=len(raw), sha256=sha(raw)))
+        hashes = {e['path'][7:]: e['sha256'] for e in entries if e['path'].startswith('source/')}
+        fingerprint = WorkspaceManager.fingerprint(hashes)
+        if legacy:
+            name = 'release_' + fingerprint[:12]
+            for field in ('project_id', 'release_id', 'policy', 'source_sha256'):
+                del manifest[field]
+            del report['source_sha256']
+        else:
+            name = 'release_v41_' + fingerprint
+            manifest.update(release_id=name, source_sha256=fingerprint)
+            report['source_sha256'] = fingerprint
+        self.path = shutil.copytree(original, original.parent / name)
+        self.base = f'/api/deliveries/{self.project}/{name}'
+        self.manifest = self.path / MANIFEST
+        for path, raw in files.items():
+            target = self.path / 'source' / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+        (self.path / REPORT).write_text(json.dumps(report))
+        manifest['total_files'] = len(entries)
+        self.manifest.write_text(json.dumps(manifest))
+        self.rebuild_manifest_for_report(self.path / REPORT)
+
+    async def test_templates_preview_and_zip_are_exact(self):
+        files = {'backend/.env.example': b'DATABASE_URL=\nPORT=\n',
+                 'frontend/web/.env.example': b'VITE_API_URL=\n'}
+        for legacy in (False, True):
+            self.template_archive(files, legacy=legacy)
+            detail = await self.detail()
+            self.assertEqual(detail['integrity'], 'verified', detail['issues'])
+            self.assertEqual(detail['legacy'], legacy)
+            result = await self.post()
+            self.assertEqual(result.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertNotIn('source/.env', archive.namelist())
+                for path, payload in files.items():
+                    member = 'source/' + path
+                    response = await self.post(member)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json(), dict(path=member, content=payload.decode()))
+                    self.assertEqual(archive.read(member), payload)
+
+    async def test_recomputed_manifest_cannot_authorize_values_or_comments(self):
+        relative = 'backend/.env.example'
+        for raw, legacy in ((b'API_KEY=private-value\n', False), (b'API_KEY=private-value\n', True),
+                            (b'# private-value\nAPI_KEY=\n', False), (b'K=\nX=\x00\n', False),
+                            (b'K=\n\xff', False), (b'K=\n' * 6000, False), (b'', True)):
+            with self.subTest(length=len(raw), legacy=legacy):
+                self.template_archive({relative: raw}, legacy=legacy)
+                state = 'invalid' if not raw or len(raw) > 16384 else 'modified'
+                await self.assert_locked(state)
+                for path in ('source/' + relative, None):
+                    response = await self.post(path)
+                    self.assertEqual(response.status_code, 409)
+                    self.assertNotIn(b'private-value', response.content)
+                    self.assertNotIn('application/zip', response.headers['content-type'])
+
+    async def test_template_exception_is_only_an_exact_file_basename(self):
+        for name in ('.env', '.env.local', '.ENV.EXAMPLE', '.env.Example', '.env.example.bak',
+                     '.env.example.', '.env.example ', '.env.example/other', '.env.real/.env.example',
+                     'logs/.env.example', 'AUX/.env.example', '.ssh/.env.example'):
+            with self.subTest(name=name):
+                relative = 'backend/' + name
+                self.template_archive({relative: b'KEY=\n'})
+                await self.assert_locked('invalid')
+                self.assertEqual((await self.post('source/' + relative)).status_code, 409)
+
+    async def test_template_directory_links_and_same_size_tampering(self):
+        folder = self.path / 'source/.env.example'
+        folder.mkdir()
+        await self.assert_locked('modified')
+        folder.rmdir()
+        self.template_archive({'backend/.env.example': b'ABC=\n'})
+        self.assertEqual((await self.detail())['integrity'], 'verified')
+        member = self.path / 'source/backend/.env.example'
+        member.write_bytes(b'XYZ=\n')  # still valid content, but no longer the published hash
+        await self.assert_locked('modified')
+        member.unlink()
+        other = self.root / 'other'
+        other.write_bytes(b'ABC=\n')
+        member.symlink_to(other)
+        await self.assert_locked('modified')
+        member.unlink()
+        os.link(other, member)
+        await self.assert_locked('modified')
+        member.unlink()
+        member.write_bytes(b'ABC=\n')
+        directory = member.parent.rename(self.root / 'backend')
+        member.parent.symlink_to(directory, target_is_directory=True)
+        await self.assert_locked('modified')
+
+    async def test_template_swap_after_validation_cannot_change_export(self):
+        relative = 'backend/.env.example'
+        safe = b'ABC=\n'
+        self.template_archive({relative: safe})
+        member = self.path / 'source' / relative
+        check = release_files.valid_env_template
+
+        def swap(raw):
+            valid = check(raw)
+            member.write_bytes(b'A=42\n')  # same size; an unsafe second read would leak this
+            return valid
+
+        for preview in ('source/' + relative, None):
+            member.write_bytes(safe)
+            with patch.object(release_files, 'valid_env_template', side_effect=swap) as validated:
+                response = await self.post(preview)
+                validated.assert_called_once_with(safe)
+            self.assertIn(response.status_code, (200, 409))
+            if response.status_code == 200:
+                if preview:
+                    self.assertEqual(response.json()['content'].encode(), safe)
+                else:
+                    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                        self.assertEqual(archive.read('source/' + relative), safe)
+            self.assertEqual((await self.post(preview)).status_code, 409)
+
+    async def test_template_byte_and_source_depth_limits(self):
+        raw = ''.join(f'K{i:05}=\n' for i in range(2048)).encode()
+        self.assertEqual(len(raw), 16384)
+        relative = 'dir/' * 30 + '.env.example'
+        self.template_archive({relative: raw})
+        self.assertEqual((await self.detail())['integrity'], 'verified')
+        self.assertEqual((await self.post('source/' + relative)).json()['content'].encode(), raw)
+        with zipfile.ZipFile(io.BytesIO((await self.post()).content)) as archive:
+            self.assertEqual(archive.read('source/' + relative), raw)
+        for path, payload in ((relative, raw + b'\n'), ('dir/' + relative, raw)):
+            self.template_archive({path: payload})
+            await self.assert_locked('invalid')

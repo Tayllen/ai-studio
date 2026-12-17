@@ -4,16 +4,16 @@ import json
 from pathlib import Path
 
 from core.v3.validator import valid_file_body
-from core.v4.workspace_manager import MAX_FILE_BYTES, WorkspaceManager
+from core.v4.file_policy import UnsafeTemplate, is_env_template, read_env_template, safe_source_path
+from core.v4.workspace_manager import MAX_FILE_BYTES
 
 
 def _file(root, name, complete):
-    relative = Path(name)
-    path = root / relative
+    if not safe_source_path(name):
+        return None, 'unsafe_path'
+    path = root / name
     try:
-        if (not relative.parts or relative.is_absolute() or '..' in relative.parts
-                or relative.as_posix() != name or path.resolve() != path or path.is_symlink()
-                or any(WorkspaceManager().ignored(Path(part)) for part in relative.parts)):
+        if path.resolve() != path or path.is_symlink():
             return None, 'unsafe_path'
         if not complete:
             return None, 'unowned_file' if path.exists() else None
@@ -21,10 +21,15 @@ def _file(root, name, complete):
             return None, 'missing'
         if path.stat().st_size > MAX_FILE_BYTES:
             return None, 'oversized'
-        content = path.read_bytes()
-        if not valid_file_body(name, content):
-            return None, 'empty'
+        if is_env_template(name):
+            content = read_env_template(path)
+        else:
+            content = path.read_bytes()
+            if not valid_file_body(name, content):
+                return None, 'empty'
         return hashlib.sha256(content).hexdigest(), None
+    except UnsafeTemplate:
+        return None, 'unsafe_template'
     except (OSError, RuntimeError, ValueError):
         return None, 'unreadable'
 

@@ -1,7 +1,23 @@
 import re
+import unicodedata
 
 from pathlib import PurePosixPath
 from core.v3.task_executor import SCOPES
+from core.v4.file_policy import safe_source_path
+
+
+class UnsafeDeliverable(ValueError):
+    """Keep model text and absolute paths out of the public failure summary."""
+
+    def __init__(self, task_id, filename, *, conflict=False):
+        label = '交付路径冲突' if conflict else '交付路径不允许'
+        if len(task_id) > 128:
+            task_id = 'unknown'
+        show = (isinstance(filename, str) and len(filename) <= 160
+                and filename.startswith(tuple(SCOPES.values())) and '..' not in filename.split('/')
+                and re.fullmatch(r'[\w./-]+', filename))
+        super().__init__(f'任务 {task_id}：{label}' + (f'（{filename}）' if show else '')
+                         + '。请检查目录、保留文件名与敏感配置；配置示例只允许 .env.example 空值模板。')
 
 
 def validate_tasks(tasks):
@@ -29,34 +45,23 @@ def validate_tasks(tasks):
         if role not in SCOPES:
             raise ValueError(f"未知Agent角色: {role}")
 
-        if not task["deliverables"]:
+        if not isinstance(task["deliverables"], list) or not task["deliverables"]:
             raise ValueError(f"任务缺少交付物: {task_id}")
 
         for filename in task["deliverables"]:
 
-            path = PurePosixPath(filename)
+            if not safe_source_path(filename) or not filename.startswith(SCOPES[role]):
+                raise UnsafeDeliverable(task_id, filename)
 
-            if (
-                path.is_absolute()
-                or ".." in path.parts
-                or path.as_posix() != filename
-            ):
-                raise ValueError(f"非法交付路径: {filename}")
+            # Match the archive reader even on case-sensitive development hosts.
+            alias = unicodedata.normalize('NFC', filename.casefold())
+            if alias in owners:
+                raise UnsafeDeliverable(task_id, filename, conflict=True)
+            owners[alias] = (task_id, filename)
 
-            if not filename.startswith(SCOPES[role]):
-                raise PermissionError(f"任务目录越权: {filename}")
-
-            if filename in owners:
-                raise ValueError(f"交付文件冲突: {filename}")
-
-            owners[filename] = task_id
-
-    for filename in owners:
-
-        for parent in PurePosixPath(filename).parents:
-
-            if parent.as_posix() in owners:
-                raise ValueError(f"文件目录冲突: {filename}")
+    for alias, (task_id, filename) in owners.items():
+        if any(parent.as_posix() in owners for parent in PurePosixPath(alias).parents):
+            raise UnsafeDeliverable(task_id, filename, conflict=True)
 
     for task in tasks:
 

@@ -11,6 +11,7 @@ MESSAGES = {
     'shape': '返回格式不符：需要 files 数组及 path、content 字符串',
     'missing': '未返回全部已分配文件',
     'empty': '生成了不允许为空的文件',
+    'unsafe_template': '配置模板 .env.example 必须逐行使用 KEY= 空值声明，不得包含值、注释或重复项',
     'python': '生成的 Python 代码语法错误',
     'escapes': 'Python 换行或反斜杠转义异常',
     'file_json': '生成的 JSON 文件格式错误',

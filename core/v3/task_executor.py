@@ -6,6 +6,7 @@ from pathlib import Path
 
 from providers.model_router import ModelRouter
 from providers.failures import ProviderFailure, from_exception
+from core.v4.file_policy import UnsafeTemplate, is_env_template, safe_source_path
 from core.v4.run_control import StopWorkflow, boundary, generation_event
 from core.v3.generation import (
     GenerationError, RETRYABLE, parse_envelope, checked_python,
@@ -80,13 +81,7 @@ class TaskExecutor:
             if not isinstance(filename, str) or not isinstance(content, str):
                 raise GenerationError('shape')
 
-            path = Path(filename)
-
-            if (
-                path.is_absolute()
-                or ".." in path.parts
-                or filename != path.as_posix()
-            ):
+            if not safe_source_path(filename):
                 raise PermissionError("非法文件路径")
 
             if not filename.startswith(scope):
@@ -105,7 +100,7 @@ class TaskExecutor:
                 )
 
             if not valid_file_body(filename, content):
-                raise GenerationError('empty')
+                raise GenerationError('unsafe_template' if is_env_template(filename) else 'empty')
             if len(content) > 200000:
                 raise GenerationError('size')
             try:
@@ -210,6 +205,9 @@ class TaskExecutor:
                 self.root,
                 task["deliverables"]
             )
+            if not all(name.startswith(SCOPES[task['role']]) for name in before):
+                raise PermissionError('交付目录越权')
+            has_template = any(map(is_env_template, before))
 
             if self.create_only and any(value is not None for value in before.values()):
                 raise RuntimeError("目标文件已存在，未自动覆盖")
@@ -253,6 +251,11 @@ class TaskExecutor:
 交付后立即结束当前任务。
 """
 
+            if has_template:
+                prompt += ('\n配置模板 .env.example 只能逐行写唯一的 ASCII 环境变量名和等号，例如 API_URL=。'
+                           '名称以字母或下划线开头，仅字母数字下划线，最多64字符。等号后必须留空。'
+                           '至少一项，不要注释、空格、引号、默认值、示例值或密钥。默认值说明放在已分配的文档中。')
+
             if task['role'] == 'tester':
                 prompt += ('\n按已审批需求独立推导断言，区分各条规则的门槛和计算顺序。'
                            '逐项核对边界值及叠加情况，不要照抄实现结果或放宽断言。')
@@ -271,7 +274,8 @@ class TaskExecutor:
                     raise from_exception(exc) from None
 
                 response_path = log_dir / f"{task_id}_{attempt}_response.txt"
-                if isinstance(response, str):
+                # Never persist a possibly secret-bearing template response, even on failure.
+                if isinstance(response, str) and not has_template:
                     with response_path.open('x', encoding='utf-8', errors='backslashreplace') as out:
                         out.write(response)
                 fixes = []
@@ -385,6 +389,8 @@ class TaskExecutor:
         except Exception as e:
             if isinstance(e, (GenerationError, ProviderFailure)):
                 error = e.marker()
+            elif isinstance(e, UnsafeTemplate):
+                error = GenerationError('unsafe_template').marker()
             elif isinstance(e, PermissionError):
                 error = GenerationError('scope').marker()
             else:

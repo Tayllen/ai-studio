@@ -10,7 +10,6 @@ from core.v4.acceptance import plan_project
 from core.v4.design_review import APPROVED_FILE, digest, load_approved
 
 from core.v4.task_store import TaskStore
-from core.v4.dependency_manager import validate_tasks
 from core.v4.storage_manager import StorageManager
 from core.v4.process_lock import execution_lock
 
@@ -29,8 +28,6 @@ class DevelopmentAdapter:
     def validate_plan(self, plan):
 
         ManagerPlanner().validate(plan)
-
-        validate_tasks(plan["tasks"])
 
         if len(plan["tasks"]) > MAX_PLAN_TASKS:
 

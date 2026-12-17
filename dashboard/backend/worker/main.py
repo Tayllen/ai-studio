@@ -11,6 +11,8 @@ from dashboard.backend.services import designs
 from dashboard.backend.worker import design
 
 from core.v4.process_lock import execution_lock, GLOBAL_LOCK
+from core.v4.dependency_manager import UnsafeDeliverable
+from core.v4.file_policy import UnsafeTemplate
 from providers.failures import ProviderFailure
 from providers.model_router import manager_planning
 from providers.planning_process import PlanningCancelled
@@ -119,7 +121,7 @@ class Worker:
                         "generation_failed": "代码生成失败，尚未进入构建和测试。请查看工作流中的节点错误。",
                         "quality_failed": ("自动修复未完成：" + result["provider_issue"]["message"]
                                            if result.get("provider_issue") else "开发或质量验收未通过"),
-                        "integrity_failed": "交付文件缺失或变更；请查看受影响任务，未自动覆盖",
+                        "integrity_failed": "交付文件安全或完整性检查未通过，请查看任务详情。未自动覆盖文件。",
                         "environment_unavailable": "本地镜像或离线依赖未就绪，请查看验收详情",
                         "verification_incomplete": "未获得有效测试证据，禁止交付",
                     }.get(result["status"], "开发或质量验收未通过"),
@@ -150,7 +152,8 @@ class Worker:
             self.store.finish(
                 job_id,
                 success=False,
-                error=("原型超出容量限制（存储 80 KiB，另有页面、共享样式和预览上限）。未保存新版本，未放行开发；请先检查稿件大小，避免重复调用。"
+                error=(str(error) if isinstance(error, (UnsafeDeliverable, UnsafeTemplate)) else
+                       "原型超出容量限制（存储 80 KiB，另有页面、共享样式和预览上限）。未保存新版本，未放行开发；请先检查稿件大小，避免重复调用。"
                        if isinstance(error, design.PrototypeTooLarge) else
                        "原型格式或安全校验失败，未放行开发。请手动重试设计生成。"
                        if isinstance(error, design.InvalidPrototype) else
