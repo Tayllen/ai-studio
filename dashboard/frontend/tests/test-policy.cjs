@@ -44,7 +44,8 @@ function compile(file, imports) {
 }
 const panel = compile('components/TestPolicy.vue', { vue })
 const page = compile('views/Quality.vue', {
-  vue, '../components/TestPolicy.vue': panel, '../services/api': { api },
+  vue, '../components/AssurancePanel.vue': compile('components/AssurancePanel.vue', { vue }),
+  '../components/TestPolicy.vue': panel, '../services/api': { api },
   '../services/monitorProjects': { useMonitorProjects: () => ({ projects, selected, project }) },
   'lucide-vue-next': Object.fromEntries(['Hammer', 'FlaskConical', 'ShieldCheck', 'Wrench', 'Package', 'RefreshCw', 'FileCode']
     .map(icon => [icon, () => h('i')]))
@@ -134,6 +135,12 @@ async function test() {
   assert.equal(state(), '未验证'); assert.match(text(policy()), /最低通过数0有效通过数0跳过数0禁止跳过否/)
   await answer(await open(), undefined); assert(!policy()); assert(dialog().props.modelValue)
   await answer(await open(), null); assert(!policy())
+  const extra = await open()
+  extra.resolve({summary:reports.quality[0], report:{ assurance:{ status:'blocked', blockers:['business_evidence'],
+    review:{status:'passed',independent:false}, targets:[{role:'ios',target:'phone',status:'unverified'}],
+    trace:{ cases:[{id:'AC01',status:'not_run',requirements:['R01'],test_tasks:['T2'],development_tasks:['T1']}],unmapped:['R02'] } } }})
+  await flush(); assert.match(text(dialog()), /独立验收.*业务验收证据不足.*缺少场景关联：R02.*iOS安装包.*业务验收.*0\/1.*AC01.*未运行/)
+  await answer(await open(),undefined); assert(!text(dialog()).includes('缺少场景关联'))
   const slow = await open(); const fast = await open(1)
   await answer(fast, { ...pass, passed_tests: 42 }, reports.quality[1]); await answer(slow, pass)
   assert.match(text(policy()), /有效通过数42/)

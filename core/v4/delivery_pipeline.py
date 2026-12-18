@@ -83,6 +83,10 @@ class DeliveryPipeline:
         boundary()
         report.update(repair_report=repair.get("report_path"), repair_status=repair["status"])
         quality = repair.get("quality") or repair.get("quality_before_rollback") or {}
+        if quality.get('assurance'):
+            extended = quality['assurance']
+            report['assurance'] = {'status': extended['status'], 'blockers': extended.get('blockers',[]),
+                                   'unmapped': extended.get('trace',{}).get('unmapped',[])}
         if quality.get("test_policy") is not None:
             report["test_policy"] = quality["test_policy"]
         if not repair["success"]:

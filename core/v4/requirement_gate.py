@@ -41,7 +41,7 @@ def rules_for(text):
             'review_required': review or len(minima) > 1}
 
 
-def approved_rules(root, hashes=None, *, expected=None):
+def approved_text(root, hashes=None, *, expected=None):
     """Load just the original requirement. Never follow a missing/replaced link."""
     root = Path(root)
     path = root / REQUIREMENT
@@ -72,7 +72,12 @@ def approved_rules(root, hashes=None, *, expected=None):
 
     if expected is not None and normalized(text) != normalized(expected):
         raise ValueError('需求文件与已审批内容不一致')
-    return rules_for(text)
+    return text
+
+
+def approved_rules(root, hashes=None, *, expected=None):
+    text = approved_text(root, hashes, expected=expected)
+    return rules_for(text) if text is not None else None
 
 
 def _count(value):

@@ -20,6 +20,7 @@ import {
 import { api } from '../services/api'
 import { useMonitorProjects } from '../services/monitorProjects'
 import TestPolicy from '../components/TestPolicy.vue'
+import AssurancePanel from '../components/AssurancePanel.vue'
 
 const { projects, selected, project, monitorError } = useMonitorProjects()
 const data = ref<any>(null)
@@ -87,6 +88,7 @@ const states: Record<string, string> = {
   delivered: '已交付',
   quality_failed: '质量验收失败',
   verification_incomplete: '测试证据不足',
+  environment_unavailable: '环境未就绪',
   pipeline_failed: '流水线失败',
   no_tests: '未发现测试',
   unsupported: '暂不支持',
@@ -508,6 +510,11 @@ onUnmounted(() => {
         <p>执行时间：{{ detail.summary.time }}</p>
 
         <p>执行耗时：{{ duration(detail.summary.duration) }}</p>
+
+        <AssurancePanel
+          v-if="dialog && category === 'quality' && detail.report?.assurance"
+          :report="detail.report.assurance"
+        />
 
         <TestPolicy
           v-if="dialog && category === 'quality' && detail.report?.test_policy != null"

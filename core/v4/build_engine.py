@@ -65,7 +65,7 @@ class BuildEngine:
 
             return report
 
-        if module.get('kind') == 'flutter_native':
+        if module.get('kind') == 'flutter_native' and not module.get('native_verified'):
             report.update(status='unsupported', error='缺少 Flutter Web 入口，不能替代原生构建')
             return report
 
@@ -91,11 +91,11 @@ class BuildEngine:
 
             copied, cwd = stage(self.workspace, module, workspace)
             command = config['command']
-            if language == 'flutter' and module.get('kind') == 'package':
+            if language == 'flutter' and module.get('kind') in ('package', 'flutter_native'):
                 if not any((cwd / 'lib').rglob('*.dart')):
                     raise Unavailable('Flutter 共享包缺少可分析的 lib 源码')
                 command = ['flutter', 'analyze', '--no-pub', 'lib']
-                report['verification'] = 'package_analysis'
+                report['verification'] = ('native_receipt_and_analysis' if module.get('native_verified') else 'package_analysis')
 
             # PHP lint：发现任何语法错误立即返回失败
             if language == "php":
@@ -141,6 +141,7 @@ class BuildEngine:
             report.update({
                 "task_id": task_id,
                 "workspace": str(workspace),
+                "work_subdir": cwd.relative_to(workspace).as_posix(),
                 "copied": copied,
                 "image_id": image["id"],
                 "command": command,
@@ -169,7 +170,7 @@ class BuildEngine:
 
         return report
 
-    def build_project(self, project_path):
+    def build_project(self, project_path, *, native_evidence=()):
 
         self.storage.check_ready()
 
@@ -189,6 +190,9 @@ class BuildEngine:
                 flush=True,
             )
 
+            if module.get('kind') == 'flutter_native':
+                module['native_verified'] = any(r['role'] in ('android','ios') and r['status'] == 'passed'
+                                                and r['target'] == module['relative_path'] for r in native_evidence)
             report = self.build_module(module)
 
             reports.append(report)

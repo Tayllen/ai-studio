@@ -105,6 +105,7 @@ class TestEngine:
                 if module.get('assigned_tests'):
                     origin = Path(module['project_root']) if module.get('project_suite') else source
                     names = []
+                    report['unittest_modules'] = {}
                     for name in module['assigned_tests']:
                         file = Path(module['project_root']) / name
                         if extra and file.is_relative_to(module['external_tests']):
@@ -118,6 +119,7 @@ class TestEngine:
                                 init.touch(exist_ok=False)
                             parent = parent.parent
                         names.append('./' + rel.as_posix())
+                        report['unittest_modules'][name] = '.'.join(rel.with_suffix('').parts)
                     command = ['python', '-m', 'unittest', '-v', *names]
                 else:
                     start = 'tests' if (workspace / 'tests').is_dir() else '.'
@@ -232,7 +234,7 @@ class TestEngine:
 
         return report
 
-    def test_project(self, project_path):
+    def test_project(self, project_path, *, device_evidence=()):
 
         self.storage.check_ready()
 
@@ -257,7 +259,12 @@ class TestEngine:
                 flush=True,
             )
 
-            report = self.test_module(module)
+            report = None
+            if module.get('suite') == 'device' and device_evidence:
+                from core.v4.target_matrix import device_result
+                report = device_result(module, device_evidence)
+            if report is None:
+                report = self.test_module(module)
 
             reports.append(report)
             boundary()

@@ -123,7 +123,12 @@ JSON结构示例：
 依赖在 requirements.txt 逐项固定 name==version，测试可位于 tests/test_*.py。
 Node 使用 npm、package-lock.json、build/test 脚本，测试输出 TAP、Jest 或 Vitest 统计。
 Java 选择 Maven 或 Gradle，Go 使用 go.mod，Rust 使用 Cargo.lock。
-Flutter 提供 pubspec.yaml 和 pubspec.lock，只支持 Web 离线验收，不能声称完成原生打包。
+Flutter 每个应用、共享包和独立测试工程均提供 pubspec.yaml 和 pubspec.lock。Web 结果不替代独立原生、微信编译和设备验收。
+用户提供编号验收场景时，在方案中输出 acceptance_plan.case_count 和 cases，逐一保留所有场景。
+每项必须有 id、requirements（需求编号数组）、development_tasks、implementation_files、test_tasks、test_file、expected。
+落实到实际任务、唯一文件归属和独立 tester，不能把跳过、计划或预计结果计为通过；禁止代替独立审查和业务验收签署。
+前后端联调采用独立测试 SQLite（STUDIO_SQLITE 或 DATABASE_URL），仿真仅用测试模式下的 STUDIO_SIMULATOR_URL。
+若需验证浏览器，规划具体可点击的隔离场景；禁止将宿主命令、真实用户数据、外部凭据写入方案。
 独立静态页面要有读取 HTML 内容并断言的 Python unittest，混合项目放 tests/frontend/web/ 等镜像目录。
 多模块测试在 tests/ 下镜像业务目录（例如 tests/frontend/web/、tests/backend/），不得省略构建清单。
 """

@@ -104,7 +104,7 @@ const stackLabels = new Map([
   ['nodejs', 'Node.js'], ['java_gradle', 'Gradle'], ['flutter', 'Flutter Web'],
   ['java_maven', 'Maven'], ['python', 'Python'], ['go', 'Go'], ['php', 'PHP'], ['rust', 'Rust'],
   ['static_web', '静态网站'], ['native', '原生应用'],
-  ['mini_program', '微信小程序'], ['device', 'Flutter 设备集成测试']
+  ['mini_program', '微信小程序'], ['device', 'Flutter 设备集成测试'], ['traceability', '业务验收关联']
 ])
 function environmentFailure(acceptance: unknown) {
   const blockers = acceptance && typeof acceptance === 'object' && !Array.isArray(acceptance) &&

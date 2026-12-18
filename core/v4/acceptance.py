@@ -8,6 +8,8 @@ from core.v4.requirement_gate import rules_for
 from core.v4.image_registry import IMAGE_REGISTRY
 from core.v4.project_detector import PROJECT_MARKERS, capability_gaps, layout, test_tree
 from core.v4.test_registry import TEST_REGISTRY
+from core.v4.target_matrix import preflight_targets
+from core.v4.traceability import matrix
 
 
 class Unavailable(RuntimeError):
@@ -82,7 +84,7 @@ def required_stacks(plan):
     return stacks
 
 
-def preflight(plan, available=None):
+def preflight(plan, available=None, *, requirement=None):
     needed = required_stacks(plan)
     available = inventory(needed) if available is None else available
     blockers = {key: available.get(key, "未配置") for key in sorted(needed)
@@ -111,12 +113,29 @@ def preflight(plan, available=None):
     for key, lock in (("rust", "Cargo.lock"), ("flutter", "pubspec.lock")):
         if key in needed and lock not in names:
             blockers.setdefault(key, "计划缺少 " + lock)
-    if any("react native" in str(v).lower() for v in [plan.get("frontend"), plan.get("targets")]):
-        blockers["native"] = "不支持 React Native 原生验收"
     if "flutter" in needed and any(s in str([plan.get(k) for k in ("platforms", "targets", "frontend")]).lower()
                                    for s in ("android", "ios")):
         blockers["native"] = "当前 Flutter 仅可验收 Web，不等同于原生安装包"
-    return {"stacks": sorted(needed), "blockers": blockers, "modules": modules,
+    stations = preflight_targets(paths, blockers)
+    if any('react native' in str(v).lower() for v in [plan.get('frontend'), plan.get('targets')]):
+        blockers['native'] = '不支持 React Native 原生验收'
+    # A declared target with missing project markers cannot borrow a sibling's readiness.
+    for role in ('android', 'ios'):
+        names = str([plan.get(k) for k in ('platforms', 'targets', 'frontend')]).lower()
+        if 'flutter' in needed and role in names and not any(s['role'] == role for s in stations):
+            blockers['native'] = '缺少对应原生工程或独立验收环境'
+    for module in modules:
+        if module['kind'] == 'flutter_native' and not any(
+                s['role'] in ('android','ios') and s['target'] == module['relative_path'] for s in stations):
+            blockers['native'] = '缺少对应原生工程，不能只验证 Dart 源码'
+    try:
+        trace = matrix(plan, requirement)
+        summary = dict(cases=len(trace['cases']), requirements=len(trace['requirements']),
+                       unmapped=trace['unmapped'], status='not_run')
+    except (ValueError, TypeError, AttributeError, KeyError):
+        blockers['traceability'] = '验收用例数量、任务归属或文件关联无效'
+        summary = {'status':'invalid'}
+    return {"traceability": summary, "stacks": sorted(needed), "blockers": blockers, "modules": modules, "stations": stations,
             "dependencies": "生成后按锁文件和本地离线缓存校验，未验证前不保证可交付"}
 
 
@@ -124,7 +143,7 @@ def plan_project(requirement):
     from agents.manager.planning import ManagerPlanner
     available = inventory()
     plan = ManagerPlanner().plan(requirement, acceptance=available)
-    plan["acceptance"] = preflight(plan, available)
+    plan["acceptance"] = preflight(plan, available, requirement=requirement)
     rules = rules_for(requirement)
     if rules:
         plan["acceptance"]["test_policy"] = rules

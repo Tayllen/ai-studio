@@ -9,6 +9,7 @@ from pathlib import Path
 
 from core.v4.config import ARTIFACT_DIR
 from core.v4.workspace_manager import WorkspaceManager
+from core.v4 import assurance
 from core.v4.requirement_gate import approved_rules, evaluate, valid_proof
 from core.v4.storage_manager import StorageManager
 
@@ -117,7 +118,13 @@ class ArtifactManager:
         if (rules and not valid_proof(summary.get("test_policy"), rules)) or (
                 not rules and "test_policy" in summary):
             raise RuntimeError("交付包缺少匹配的需求测试门槛证据")
-        if (manifest.get("policy") != policy_for(rules) or manifest.get("project_id") != source.name
+        extended = assurance.policy(source, hashes)
+        if extended:
+            if not assurance.check_current(source, hashes, summary.get('assurance_proof')):
+                raise RuntimeError('扩展验收凭据已变更、过期或不完整，请复验')
+        elif 'assurance_proof' in summary:
+            raise RuntimeError('项目与扩展验收凭据不匹配')
+        if (manifest.get("policy") != (assurance.POLICY if extended else policy_for(rules)) or manifest.get("project_id") != source.name
                 or manifest.get("release_id") != target.name
                 or manifest.get("source_sha256") != fingerprint or not hashes
                 or set(actual) != set(expected) | {"reports/repair_report.json", "DELIVERY.md"}
@@ -137,6 +144,8 @@ class ArtifactManager:
 
     def canonical(self, source, hashes):
         policy = policy_for(approved_rules(source, hashes))
+        if assurance.policy(source, hashes):
+            policy = assurance.POLICY
         return self.project_dir(source) / f"release_{policy}_{self.workspace.fingerprint(hashes)}"
 
     def lookup(self, source, hashes):
@@ -165,6 +174,16 @@ class ArtifactManager:
             raise RuntimeError("需求测试门槛未通过或证据与测试报告不一致")
         if rules is None and proof is not None:
             raise RuntimeError("验收门槛与项目需求不一致")
+        extended = assurance.policy(source, hashes)
+        record = quality.get('assurance_proof')
+        if extended:
+            details = quality.get('assurance') or {}
+            if (not assurance.check_current(source, hashes, record, quality) or details.get('status') != 'passed'
+                    or details.get('blockers') != [] or details.get('source_sha256') != record['source_sha256']
+                    or not assurance.match_details(record, details)):
+                raise RuntimeError('无有效独立审查和业务验收证据，不得交付')
+        elif record is not None:
+            raise RuntimeError('意外的扩展验收凭据')
         if target.exists() or target.is_symlink():
             if not new_release:
                 return self.lookup(source, hashes)
@@ -186,13 +205,15 @@ class ArtifactManager:
                        "build_modules": quality["build"]["passed"], "test_modules": quality["tests"]["passed"]}
             if rules:
                 summary["test_policy"] = proof
+            if extended:
+                summary['assurance_proof'] = record
             (reports / "repair_report.json").write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             (staging / "DELIVERY.md").write_text(
-                f"# AI Studio {'V4.4' if rules else 'V4.1'} Delivery\n\n项目编号：{source.name}\n\n交付版本：{target.name}\n\n"
+                f"# AI Studio {'V4.4' if rules or extended else 'V4.1'} Delivery\n\n项目编号：{source.name}\n\n交付版本：{target.name}\n\n"
                 f"构建状态：通过\n\n测试状态：通过\n\n源码 SHA256：{fingerprint}\n", encoding="utf-8")
             manifest = self.create_manifest(staging)
-            manifest.update(policy=policy_for(rules), project_id=source.name, release_id=target.name,
+            manifest.update(policy=assurance.POLICY if extended else policy_for(rules), project_id=source.name, release_id=target.name,
                             source_sha256=fingerprint)
             (staging / "manifest.json").write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")

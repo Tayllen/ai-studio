@@ -2,12 +2,18 @@
 
 本地 WSL 单用户环境。`main_v4.py` 和 Dashboard Worker 使用同一条 LangGraph 主图：已审批计划 → SQLite 任务领取和依赖执行 → 文件复核 → 离线构建与测试 → 有限修复 → 交付。`main_v3.py` 是兼容入口，不提供 V4.1–V4.3 的全部保护。安装依赖以 `pyproject.toml` / `uv.lock` 和 Dashboard 自己的依赖文件为准；当前要求 Python ≥ 3.13、项目 `.venv`、已配置的模型路由、Rootless Docker、D/E 挂载及磁盘余量。配置和限额见 `core/v4/config.py`。
 
-## V4.4 第一阶段 · 明确的测试门槛
+## 三阶段扩展验收（隔离候选）
 
-- 在原始需求中明确写出项目级约束，例如「编写至少 20 个有效测试用例。禁止跳过测试。」。规划阶段把识别到的结果放在 `acceptance.test_policy`，审批前请核对。未命中此有限语法不代表已理解其他描述；复杂、分模块或多个不同下限等已识别的歧义情况不自动判为通过。当前不是通用自然语言验收器，不验证每条业务需求、代码覆盖率或断言是否充分。
+- [离线依赖库存](docs/offline-supply.md)：按锁文件、固定版本及镜像 ID 自动导入已批准库存，缺失或不匹配就停止，不自行联网下载。
+- [项目浏览器](docs/project-probe.md)和[服务联调](docs/assurance.md)：真实 Chromium 点击、受限接口桥、一次性 Python 服务与 SQLite、重启复查和八类仿真通道。Dashboard 自身的 UI 回归不替代项目验收。
+- [终端和业务验收](docs/assurance.md)：按应用和系统分派至独立站，检查带签名的原生、微信、设备、代码审查与业务证据。识别任务或通过预检不表示跑过真机、完成业务验收或可以上线。
+
+## V4.4 · 项目级测试门槛
+
+- 在原始需求中明确写出项目级约束，例如「编写至少 20 个有效测试用例。禁止跳过测试。」。规划阶段把识别到的结果放在 `acceptance.test_policy`，审批前请核对。未命中此有限语法不代表已理解其他描述；复杂、分模块或多个不同下限等已识别的歧义情况不自动判为通过。该门槛仅核对测试计数，不是通用自然语言验收器；结构化业务场景另行核验，也不自动证明代码覆盖率或断言充分性。
 - 使用审批输入及本次 `docs/requirements.md`，不以生成模型给出的统计为准。当前严格证据支持 Python 与静态网页合同的 Python 3.13 `unittest -v`，以成功退出、逐条 `ok`/`skipped` 和结尾汇总交叉核对；仅计入实际通过数。无跳过禁令时跳过的用例不计入最低通过数。禁止跳过时即使通过数达标，额外跳过一条也会阻断。非标准输出、复杂子测试、expected failures、超长或被截断的结果及暂不支持的技术栈，在需要严格证据时不能代为推断。文本核对不能证明一份完整伪造的测试输出是真实的。
 - 构建、测试原有失败分类不变。测试进程成功但门槛未通过或证据不足时为 `verification_incomplete`，不进入模型修复，不允许交付。Dashboard「编译与测试 → 质量验收 → 查看详情」展示该次报告的门槛与原因，旧记录不补造。门槛与结果写入对应验收报告；交付摘要只保存结构化数值和判断，不附测试正文。
-- 有明确门槛的项目需要 `release_v44_<源码指纹>` 证据，不能用历史 `v41` 包替代。新验收、复用与导出均检查门槛。原有历史包保留且只读展示，不能据此推断已通过新门槛。无对应约束时沿用原有 `v41` 验收命名空间。
+- 有明确门槛的项目需要 `release_v44_<源码指纹>` 证据，不能用历史 `v41` 包替代。新验收、复用与导出均检查门槛。原有历史包保留且只读展示，不能据此推断已通过新门槛。扩展验收使用更严格的 `v44e`，也须满足已有计数约束；两者都不适用时沿用 `v41`。
 - Dashboard 的 Playwright 入口及 Linux 运行库说明见 [前端测试说明](dashboard/frontend/README.md)。`pnpm run test:browser:check` 不启动浏览器，`pnpm run test:browser` 才进行真实 Chromium 点击；两者均不请求生产后台。前端模拟响应不替代后端测试，亦不用于运行未受信任的生成项目。
 
 ## Dashboard · 确认与启动分开
@@ -108,8 +114,8 @@
 - 若旧版仅因合法 `.env.example` 路径被拦，修复生效后无需改名、重做规划或重签设计。先核对验收环境；Dashboard 的开发重试只回到「待启动开发」，仍需本人再次授权启动。通过路径检查不代表独立的镜像、依赖和测试检查也会通过。
 - `--accept-existing` 仅用于逐一审核过的**已完成**文件，包括旧项目无哈希记录。只接受本次检查到的精确内容，强制重验，通过后才更新基线；不会强制重复发布。缺失、非法空文件、链接、损坏的记录不能直接确认。未完成任务如有残留文件，先手工备份并移出目标路径再恢复。
 - `environment_unavailable`：检查 `acceptance.blockers`、构建/测试报告中的镜像、依赖清单及本地缓存。`verification_incomplete`：补充可执行测试或可解析的测试结果。两者都不应靠 AI 改业务代码解决。普通代码失败可进入修复，改后再次构建、测试；回滚发现外部变更会保留现场。断电时不保证跨文件和 SQLite 的原子事务，恢复检查会拦住不一致的内容。
-- 默认依据项目 ID、验收策略命名空间（`v41` 或显式门槛的 `v44`）、可交付相对路径及文件 SHA256 的稳定指纹识别同一版本。包括 `docs/`、源码、依赖清单及测试；忽略任务库、运行锁、日志、常见凭据、依赖及构建缓存和链接，过滤规则见 `core/v4/file_policy.py` 和 `WorkspaceManager`。不要把密钥写入源码或需求文档。
-- 普通恢复先验证任务文件，再校验已交付清单、源文件指纹与验收摘要；验证成功可在缺少镜像时复用，不再构建、修复或另建版本。损坏的同指纹版本会阻断，先保留现场并手工检查；不要覆盖历史产物。旧 V4 随机版本保留，不当作可复用证据。首次通过后建立 `release_<策略>_<指纹>`；`--new-release` 强制重验，同指纹已存在时另建带随机后缀的版本，普通恢复仍指向标准版本。更换工具链后若要重新验收，请显式重发。
+- 默认依据项目 ID、验收策略命名空间（`v41`、显式门槛 `v44` 或扩展验收 `v44e`）、可交付相对路径及文件 SHA256 的稳定指纹识别同一版本。包括 `docs/`、源码、依赖清单及测试；忽略任务库、运行锁、日志、常见凭据、依赖及构建缓存和链接，过滤规则见 `core/v4/file_policy.py` 和 `WorkspaceManager`。不要把密钥写入源码或需求文档。
+- 普通恢复先验证任务文件，再校验已交付清单、源文件指纹与验收摘要；扩展版本还重新核对独立凭据、私有质量归档和截图；验证成功可在缺少镜像时复用，不再构建、修复或另建版本。损坏的同指纹版本会阻断，先保留现场并手工检查；不要覆盖历史产物。旧 V4 随机版本保留，不当作可复用证据。首次通过后建立 `release_<策略>_<指纹>`；`--new-release` 强制重验，同指纹已存在时另建带随机后缀的版本，普通恢复仍指向标准版本。更换工具链后若要重新验收，请显式重发。
 - 产物位于 `/mnt/e/AI-Agent/artifacts/<项目>/release_*/`，含 `source/`、`reports/repair_report.json`、`manifest.json` 及 `DELIVERY.md`。这是**源代码交付**，不是生产部署或原生安装包。SHA256 用于检测不一致，不是对抗可重写全部文件者的数字签名。常驻 Worker 需另行获准并在空闲时重启才能加载新代码。
 
 ## 多模块验收边界
@@ -118,7 +124,7 @@
 - Flutter `path:` 与 npm `file:` 支持项目内独立目录的有界传递依赖。拒绝越界、别名、重叠根、循环、缺失清单和不安全链接；未实现通配工作区或任意包管理器。构建与测试在独立副本保留目录关系，以固定命令和分离的路径参数切换工作目录，不在宿主执行项目脚本。带本地包时，维护者用 `DependencyManager().inspect(module, language, project_root=root)` 覆盖关联包清单与锁文件；镜像 ID 和逐文件摘要检查不变。
 - 官方 Gradle 镜像声明的 `/home/gradle/.gradle` 卷由只读空挂载覆盖，避免 `--read-only` 下额外创建可写匿名卷；Gradle 用户缓存仍在隔离的 `/workspace/.studio-deps`。
 - 测试按最近的匹配模块独占分配，`tests/<模块相对路径>/` 可提供外部用例。集中 npm / Flutter 测试工程用自己的清单、锁和离线缓存，按被测模块分区；Flutter 可用 `test/<模块>/...` 或不歧义的 `test/<模块>_…_test.dart`，须声明对应本地包。独立 Python 文件合同不替代前端框架测试。无归属、零用例和无执行证据均不放行；设备 `integration_test` 不混作单元测试。文件归属只是分派，不等于真实执行或业务覆盖。
-- 识别到原生安装包工程、微信小程序、Flutter 设备集成测试等缺少独立运行器的目标，预检单独列出；直接运行质量门禁也不能仅凭 Web 或普通 Gradle 结果交付。安装 Web 镜像不会解除原生、设备或项目依赖缺口。未对旧任务、已审批文档或历史交付包进行迁移。
+- 识别到原生安装包工程、微信小程序、Flutter 设备集成测试等需要独立验收站的目标，预检单独列出；直接运行质量门禁也不能仅凭 Web 或普通 Gradle 结果交付。安装 Web 镜像不会解除原生、设备或项目依赖缺口。未对旧任务、已审批文档或历史交付包进行迁移。
 
 ## 验收环境
 
@@ -131,10 +137,10 @@
 - Python：`compileall` 语法检查 + `unittest`。支持 `backend/requirements.txt` 配合 `tests/test_*.py` 从项目根导入 `backend`。依赖用 `name==version`；合并根目录、`backend/`、`tests/` 的直接固定依赖，匹配 Python 镜像 ID 和现有 wheel 清单，校验 SHA256 后在一次性虚拟环境 `pip --no-index` 安装、`pip check`。不自动支持动态依赖或仅提供 Poetry/uv 锁文件的环境。
 - 静态网页：HTML 存在性检查 + 独立的 Python unittest 文件合同，不代表浏览器渲染或交互验收。混合项目用 `tests/frontend/web/test_page.py` 测 `frontend/web/`，不能借用后端测试。
 - Go：`go build`、`go test -count=1 -v`，禁用在线模块与工具链下载。PHP：`php -l` 和实际运行 `tests/test_*.php` / `tests/*_test.php` 脚本，开启断言；脚本失败须以非零退出。两者当前按无需外网、无需额外下载的项目验收。
-- 已接入但需要另备工具链与依赖：Node.js/npm（build、test，TAP/Jest/Vitest 统计）、Maven（package、Surefire）、Gradle（assemble、test）、Rust（Cargo.lock、离线 build/test）、Flutter Web（预热本地镜像 `localhost/ai-studio/flutter-web:offline`、`pubspec.lock`、Web build/test）。不提供 Android、iOS 或 React Native 原生验收。不可仅凭规则已开启就宣称这些栈已实测通过。
+- 已接入但需要另备工具链与依赖：Node.js/npm（build、test，TAP/Jest/Vitest 统计）、Maven（package、Surefire）、Gradle（assemble、test）、Rust（Cargo.lock、离线 build/test）、Flutter Web（预热本地镜像 `localhost/ai-studio/flutter-web:offline`、`pubspec.lock`、Web build/test）。Flutter 原生 Android 和 iOS 仅走独立站，不由 Web 镜像验收；不支持 React Native 原生验收。不可仅凭规则已开启就宣称这些栈已实测通过。
 - 测试工程师在 `tests/<模块相对路径>/` 交付测试，例如 `tests/frontend/web/app.test.js`、`tests/backend/org/demo/AppTest.java`。单一匹配模块也支持平铺的 `tests/` 测试文件。只在沙箱副本中映射位置，不修改业务源码。测试框架需按对应目录发现这些文件。
 
-**离线包约定**：只使用可信维护者预置的缓存。Python 使用 `PythonPackageDownloader` 既有 `/mnt/e/AI-Agent/cache/python/<fingerprint>/manifest.json` 和 wheel 文件。其他支持的包由 `DependencyManager().inspect(module, language)` 给出 `cache_path` 和 `fingerprint`；在该目录提供 `manifest.json`（`fingerprint`、`image_id` 和 `files`，其中 `files` 为相对路径到 SHA256 的映射），数据放 `bundle/<相对路径>`。npm 用 `_cacache/`，Gradle 用 `caches/`，Maven 用本地仓库布局，Cargo 用 `registry/`、`git/`，Pub 用 `hosted/`、`hosted-hashes/` 或 `git/`。不允许越界路径、链接或不匹配的文件摘要。校验只证明内容与清单一致，不证明第三方依赖本身可信。此版本不自动生成这些非 Python 离线包。
+**离线包约定**：只使用可信维护者预置的缓存。Python 使用 `PythonPackageDownloader` 既有 `/mnt/e/AI-Agent/cache/python/<fingerprint>/manifest.json` 和 wheel 文件。其他支持的包由 `DependencyManager().inspect(module, language)` 给出 `cache_path` 和 `fingerprint`；在该目录提供 `manifest.json`（`fingerprint`、`image_id` 和 `files`，其中 `files` 为相对路径到 SHA256 的映射），数据放 `bundle/<相对路径>`。npm 用 `_cacache/`，Gradle 用 `caches/`，Maven 用本地仓库布局，Cargo 用 `registry/`、`git/`，Pub 用 `hosted/`、`hosted-hashes/` 或 `git/`。不允许越界路径、链接或不匹配的文件摘要。校验只证明内容与清单一致，不证明第三方依赖本身可信。Python、npm、Flutter、Gradle 可用离线库存工具封装、核对和按需导入；Maven、Cargo 仍需手工准备。
 
 ## 有边界的回归
 
@@ -142,7 +148,7 @@
 
 ```sh
 export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
-PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures test_model_concurrency test_unittest_evidence test_requirement_gate test_manager_planning test_planning_process test_design_document test_design_storage test_design_workflow test_env_templates
+PYTHONPATH=tests/v4:. .venv/bin/python -B -m unittest -bv test_parallel_workflow test_project_graph test_reliability test_v42 test_generation test_provider_failures test_model_concurrency test_unittest_evidence test_requirement_gate test_manager_planning test_planning_process test_design_document test_design_storage test_design_workflow test_env_templates test_local_packages test_module_acceptance test_offline_supply test_assurance test_journey
 .venv/bin/python -B -m dashboard.backend.tests.test_job_store
 .venv/bin/python -B -m tests.v4.test_project_detector
 # Dashboard 的 FastAPI 和 Worker 的 LangGraph 分属不同虚拟环境

@@ -6,7 +6,9 @@ from pathlib import Path
 
 from core.v4.config import ARCHIVE_LOG_DIR
 from core.v4.build_engine import BuildEngine
-from core.v4.project_detector import capability_gaps, ProjectDetector
+from core.v4.project_detector import ProjectDetector
+from core.v4.workspace_manager import WorkspaceManager
+from core.v4 import assurance
 from core.v4.test_engine import TestEngine
 from core.v4.requirement_gate import approved_rules, evaluate
 
@@ -47,8 +49,17 @@ class QualityGate:
             "tests": None,
         }
 
-        gaps = capability_gaps(ProjectDetector(root).paths())
-        if gaps:
+        try:
+            hashes = WorkspaceManager().hashes(root)
+            extra, gaps = assurance.start(root, hashes, ProjectDetector(root).paths())
+        except (ValueError, KeyError, OSError, TypeError, AttributeError, RecursionError):
+            report.update(status='verification_incomplete', assurance={'status':'blocked', 'blockers':['invalid_mapping']})
+            return self.save(report, started)
+        physical = extra['targets'] if extra else []
+        if extra:
+            report['assurance'] = extra
+        if gaps or any(row['status'] != 'passed' for row in physical):
+            extra.update(status='blocked', blockers=['target_evidence'])
             report.update(status='verification_incomplete', unsupported_targets=gaps)
             return self.save(report, started)
 
@@ -57,7 +68,7 @@ class QualityGate:
             flush=True,
         )
 
-        build = self.builder.build_project(root)
+        build = self.builder.build_project(root, native_evidence=physical) if physical else self.builder.build_project(root)
 
         report["build"] = build
 
@@ -74,7 +85,7 @@ class QualityGate:
             flush=True,
         )
 
-        tests = self.tester.test_project(root)
+        tests = self.tester.test_project(root, device_evidence=physical) if physical else self.tester.test_project(root)
 
         report["tests"] = tests
         rules = approved_rules(root)
@@ -96,6 +107,19 @@ class QualityGate:
             # Incomplete evidence is not a business-code defect. Never send it to AI repair.
             report["status"] = "verification_incomplete"
             return self.save(report, started)
+
+        if extra:
+            try:
+                evidence = self.log_root / 'screens' / extra['source_sha256']
+                proof = assurance.finish(root, hashes, extra, report, evidence)
+            except (ValueError, KeyError, OSError, TypeError, AttributeError, RecursionError):
+                extra.update(status='blocked', blockers=['invalid_evidence'])
+                proof = None
+            if not proof:
+                missing_env = extra.get('journey',{}).get('status') == 'environment_unavailable'
+                report['status'] = 'environment_unavailable' if missing_env else 'verification_incomplete'
+                return self.save(report, started)
+            report['assurance_proof'] = proof
 
         report["status"] = "passed"
 
@@ -123,15 +147,10 @@ class QualityGate:
 
         report["report_path"] = str(path)
 
-        path.write_text(
-            json.dumps(
-                report,
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
+        if 'assurance_proof' in report:
+            assurance.stamp(report, path.name)
+        with path.open('x', encoding='utf-8') as stream:
+            json.dump(report, stream, ensure_ascii=False, indent=2)
         return report
 
 

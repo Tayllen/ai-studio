@@ -119,7 +119,14 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
     journal = saver = None
     retry_hints = {}
     if deliver:
-        readiness = preflight(plan)
+        from core.v4.assurance import PLAN, planned, read_plan
+        from core.v4.workspace_manager import WorkspaceManager
+        if planned(plan):
+            root = Path(project_path).resolve()
+            current = WorkspaceManager().hashes(root)
+            if PLAN not in current or read_plan(root, current) != plan:
+                raise ValueError('扩展验收与已批准规划不符')
+        readiness = preflight(plan, requirement=requirement)
         can_reuse = not (new_release or accept_existing) and all(t['status'] == 'completed' for t in tasks)
         if readiness['blockers'] and not can_reuse:
             return {'success': False, 'status': 'environment_unavailable', 'acceptance': readiness}
