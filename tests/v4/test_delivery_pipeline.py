@@ -247,6 +247,17 @@ class DockerAcceptanceTests(unittest.TestCase):
         self.assertEqual(len(list((self.base / 'artifacts').glob('*/release_*'))), 1)
         self.assertEqual([t['attempts'] for t in TaskStore(root).get_tasks()], [1, 1])
 
+    def test_gradle_declared_volume_is_read_only(self):
+        sandbox = DockerSandbox()
+        image = 'gradle:8-jdk21'
+        if sandbox.docker(['image', 'inspect', image]).returncode != 0:
+            self.skipTest('Gradle toolchain not installed')
+        result = sandbox.run('gradle-volume', image, ['sh', '-ec',
+            'test ! -w /home/gradle/.gradle && test -w /workspace && '
+            'test -w /tmp && grep -q " /home/gradle/.gradle ro," /proc/self/mountinfo'],
+            role='java_build', timeout=60)
+        self.assertTrue(result.success, result.stderr)
+
     def test_go(self):
         self.put({'backend/go.mod': 'module example.local/calc\n\ngo 1.25\n',
                   'backend/main.go': 'package calc\nfunc Add(a,b int) int {return a+b}\n',

@@ -24,7 +24,7 @@ from core.v4.config import (
 
 # 仅允许经过管理员确认的镜像。
 # 后续根据实际开发语言扩展。
-from core.v4.image_registry import ALLOWED_IMAGES
+from core.v4.image_registry import ALLOWED_IMAGES, IMAGE_REGISTRY
 
 
 @dataclass
@@ -282,6 +282,13 @@ class DockerSandbox:
             / f"{task_id}_{run_id}.json"
         )
 
+        # The official Gradle image declares a VOLUME. --read-only alone still
+        # gives it a writable anonymous Docker volume. Keep all caches in the
+        # disposable /workspace and mask only that predeclared mount.
+        masks = []
+        if image == IMAGE_REGISTRY['java_gradle']['image']:
+            masks = ['--tmpfs', '/home/gradle/.gradle:ro,nosuid,nodev,noexec,size=64k']
+
         args = [
             "run",
             "--rm",
@@ -301,6 +308,7 @@ class DockerSandbox:
 
             "--tmpfs",
             "/tmp:rw,nosuid,nodev,size=256m",
+            *masks,
 
             "--mount",
             (

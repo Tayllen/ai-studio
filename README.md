@@ -116,6 +116,7 @@
 
 - 规划预检和源码扫描共用相对路径识别。`tests/` 中的依赖清单属于测试工程，不是独立应用；Flutter 的 `android/` 与其 `app/` 是原生子工程，不重复作为 Java 服务。独立 Gradle 工程和工具链预检仍保留。Flutter Web 需要 Web 入口；共享包检查 `lib` 下的 Dart 源码并执行 `flutter analyze --no-pub lib`，仍要求实际测试，不能计作 Web 制品。
 - Flutter `path:` 与 npm `file:` 支持项目内独立目录的有界传递依赖。拒绝越界、别名、重叠根、循环、缺失清单和不安全链接；未实现通配工作区或任意包管理器。构建与测试在独立副本保留目录关系，以固定命令和分离的路径参数切换工作目录，不在宿主执行项目脚本。带本地包时，维护者用 `DependencyManager().inspect(module, language, project_root=root)` 覆盖关联包清单与锁文件；镜像 ID 和逐文件摘要检查不变。
+- 官方 Gradle 镜像声明的 `/home/gradle/.gradle` 卷由只读空挂载覆盖，避免 `--read-only` 下额外创建可写匿名卷；Gradle 用户缓存仍在隔离的 `/workspace/.studio-deps`。
 - 测试按最近的匹配模块独占分配，`tests/<模块相对路径>/` 可提供外部用例。集中 npm / Flutter 测试工程用自己的清单、锁和离线缓存，按被测模块分区；Flutter 可用 `test/<模块>/...` 或不歧义的 `test/<模块>_…_test.dart`，须声明对应本地包。独立 Python 文件合同不替代前端框架测试。无归属、零用例和无执行证据均不放行；设备 `integration_test` 不混作单元测试。文件归属只是分派，不等于真实执行或业务覆盖。
 - 识别到原生安装包工程、微信小程序、Flutter 设备集成测试等缺少独立运行器的目标，预检单独列出；直接运行质量门禁也不能仅凭 Web 或普通 Gradle 结果交付。安装 Web 镜像不会解除原生、设备或项目依赖缺口。未对旧任务、已审批文档或历史交付包进行迁移。
 
