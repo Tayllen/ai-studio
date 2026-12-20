@@ -40,18 +40,33 @@ def numbered(text):
     return codes - cases, cases
 
 
-def matrix(plan, requirement=None):
-    original, expected_cases = numbered(requirement)
+def matrix(plan, requirement=None, *, source_refs=None):
+    strict = 'acceptance_policy' in plan or source_refs is not None
+    if strict:
+        from core.v4.acceptance_planning import POLICY, source_index
+        if plan.get('acceptance_policy', POLICY) != POLICY:
+            raise ValueError('unknown acceptance policy')
+        if requirement is not None:
+            source_refs = source_index(requirement)
+        if source_refs is None:
+            review = plan['acceptance']['review']
+            source_refs = review['sources'], review['original_cases']
+        original, expected_cases = ({v['id'] for v in seq} for seq in source_refs)
+        if not original:
+            raise ValueError('empty source index')
+    else:
+        original, expected_cases = numbered(requirement)
     ac = plan.get('acceptance_plan')
     if not isinstance(ac, dict) or ('cases' not in ac and 'case_count' not in ac):
-        if expected_cases:
+        if strict or expected_cases:
             raise ValueError('numbered acceptance cases missing from plan')
         return {'cases':[], 'requirements':{}, 'unmapped':[]}
     cases = ac.get('cases')
     count = ac.get('case_count', len(cases) if isinstance(cases, list) else 0)
     if (not isinstance(cases, list) or type(count) is not int or not 0 < count <= 256 or count != len(cases)):
         raise ValueError('acceptance case count')
-    owners, tasks, links = {}, {}, {}
+    owners, tasks, links = {}, {}, {k: set() for k in original} if strict else {}
+    assigned = {}
     for task in plan['tasks']:
         name = task['id']
         if not IDENT.fullmatch(name) or name in tasks:
@@ -61,12 +76,15 @@ def matrix(plan, requirement=None):
             if path in owners or not safe_source_path(path):
                 raise ValueError('unknown deliverable')
             owners[path] = name
-        for code in ids(task.get('requirements', []), required=False):
+        assigned[name] = ids(task.get('requirements', []), required=False)
+        for code in assigned[name]:
             if not re.fullmatch('AC[0-9]+', code):
                 links.setdefault(code, set())
+    module_refs = set()
     for module in (plan.get('prd') or {}).get('modules', []):
         if isinstance(module, dict) and isinstance(module.get('requirements'), list):
             for code in ids(module['requirements'], required=False):
+                module_refs.add(code)
                 if not re.fullmatch('AC[0-9]+', code):
                     links.setdefault(code, set())
     seen, rows = set(), []
@@ -92,6 +110,16 @@ def matrix(plan, requirement=None):
         rows.append(dict(id=name, requirements=reqs, development_tasks=sorted(dev), test_tasks=sorted(test),
                          implementation_files=paths, extra_owners=sorted({owners[p] for p in paths} - dev),
                          test_file=file, expected_sha256=sha(expected.encode()), status='not_run'))
+        if strict:
+            rows[-1].update(test_method=case['test_method'], action_sha256=sha(case['action'].encode()))
+    if strict:
+        if set(links) != original or not module_refs <= original | seen or any(
+                not refs <= original | seen for refs in assigned.values()):
+            raise ValueError('non-source reference')
+        for name, refs in assigned.items():
+            related = [r for r in rows if name in r['development_tasks'] or name in r['test_tasks']]
+            if not refs <= {code for row in related for code in [row['id'], *row['requirements']]}:
+                raise ValueError('task assigned to unrelated case')
     if not original <= links.keys() or not expected_cases <= seen:
         raise ValueError('numbered requirement or case missing from plan')
     return {'cases':rows, 'requirements':{k:sorted(v) for k,v in sorted(links.items())},
@@ -166,6 +194,7 @@ def evaluate(plan, hashes, tests, business):
         elif not business:
             row['status'] = 'awaiting_independent_result'
         elif (item.get('status') != 'passed' or not isinstance(actual,str) or not actual.strip()
+              or ('test_method' in row and method != row['test_method'])
               or item.get('expected_sha256') != row['expected_sha256']
               or not _witness(row['test_file'], method, tests['modules'])):
             row['status'] = 'insufficient_evidence'

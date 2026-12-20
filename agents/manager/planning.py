@@ -133,18 +133,38 @@ Flutter 每个应用、共享包和独立测试工程均提供 pubspec.yaml 和 
 多模块测试在 tests/ 下镜像业务目录（例如 tests/frontend/web/、tests/backend/），不得省略构建清单。
 """
 
-        content = self.router.invoke(
-            "manager", prompt
-        ).strip()
+            from core.v4.acceptance_planning import POLICY, PlanningIncomplete, assess, instructions
+            from providers.model_router import check_planning_cancelled
+            prompt += instructions(requirement)
 
-        if content.startswith("```"):
-            lines = content.splitlines()
-
-            if lines[-1].strip() == "```":
-                content = "\n".join(lines[1:-1])
-
-        plan = json.loads(content)
-        self.validate(plan)
+        for attempt in (1, 2):
+            # Provider, cancellation, malformed JSON and unsafe deliverables are not coverage gaps.
+            if acceptance is not None:
+                check_planning_cancelled()
+            content = self.router.invoke('manager', prompt).strip()
+            if content.startswith('```'):
+                lines = content.splitlines()
+                if lines[-1].strip() == '```':
+                    content = '\n'.join(lines[1:-1])
+            plan = json.loads(content)
+            self.validate(plan)
+            if acceptance is None:
+                break
+            check_planning_cancelled()
+            for key in ('acceptance', 'design_review', '_dashboard_start_sha256', 'assurance_proof',
+                        'approved', 'approval', 'status', 'result', 'routing'):
+                plan.pop(key, None)
+            plan['acceptance_policy'] = POLICY
+            review = assess(plan, requirement, attempt, generating=True)
+            if review['status'] == 'ready':
+                plan['acceptance'] = {'review': review}
+                break
+            if attempt == 2:
+                raise PlanningIncomplete(review)
+            # Supply only bounded server-generated diagnostics. Never re-inject a raw model reply.
+            prompt += ('\n验收规划未通过，唯一一次补漏。请按原文重新输出完整方案 JSON，'
+                       '修正以下所有问题，不能忽略或缩减原需求：\n'
+                       + json.dumps(review['issues'], ensure_ascii=False))
 
         log_dir = ROOT / "logs"
         log_dir.mkdir(exist_ok=True)

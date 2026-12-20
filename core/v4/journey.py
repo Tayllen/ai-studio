@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -63,8 +64,10 @@ def _service_spec(spec, root):
         require(path.resolve() == path and path.is_file() and path.stat().st_nlink == 1, '服务入口文件缺失')
     health = spec.get('health', '/health')
     require(KEY.fullmatch('GET ' + health), '健康检查路径无效')
-    tables, modes = spec['tables'], spec.get('simulate', {})
-    require(isinstance(tables, dict) and 0 < len(tables) <= 64 and all(
+    stateless = spec.get('storage') == 'none'
+    require(not stateless or (not bootstrap and 'tables' not in spec), '无状态服务不能指定数据库参数')
+    tables, modes = spec.get('tables', {}), spec.get('simulate', {})
+    require(stateless or isinstance(tables, dict) and 0 < len(tables) <= 64 and all(
         re.fullmatch(r'[a-zA-Z_]\w{0,63}', k, re.ASCII) and type(v) is int and 0 <= v <= 10000000
         for k, v in tables.items()), '必须指定 SQLite 表及预期行数')
     require(isinstance(modes, dict) and all(k in CHANNELS and v in MODES for k, v in modes.items()), '无效仿真通道')
@@ -120,16 +123,22 @@ def _service(root, spec, report):
             peer.settimeout(25)
             yield call
             proof = call({'finish': True})
-            require(proof['tables'] == spec['tables'] and all(type(n) is int for n in proof['tables'].values()), 'SQLite 恢复后行数与预期不符')
+            require(proof['tables'] == spec.get('tables', {}) and all(type(n) is int for n in proof['tables'].values()), 'SQLite 恢复后行数与预期不符')
             require(set(proof['simulated']) == set(config['simulate']) and all(
                 type(v) is int and v > 0 for v in proof['simulated'].values()), '仿真通道未实际使用')
             report.update(tables=proof['tables'], simulated=proof['simulated'])
+            if not config['tables']:
+                report['storage'] = 'none'
         require(future.result().success, '联调容器未正常退出')
 
 
-def _check_api(call, checks, report):
+def _check_api(call, checks, report, phase='before_restart'):
     require(isinstance(checks, list) and 0 < len(checks) <= 40, '需要独立 API 断言')
     for check in checks:
+        case = check.get('case_id')
+        if case is not None:
+            require(isinstance(case, str) and ID.fullmatch(case), '接口场景编号非法')
+            report['failed_case_ids'] = [case]
         key = check['key']
         require(KEY.fullmatch(key) and isinstance(check.get('expected'), dict) and check['expected'], '接口缺少预期结果')
         answer = call({'key': key, 'body': check.get('body')})
@@ -137,6 +146,9 @@ def _check_api(call, checks, report):
         require(answer['status'] == check.get('status', 200) and isinstance(answer['body'], dict) and all(
             k in answer['body'] and equal(answer['body'][k], v) for k, v in check['expected'].items()), 'API 断言失败')
         report['api_checks'] += 1
+        if case is not None:
+            report.setdefault('api_evidence', []).append(dict(id=case, phase=phase, status=answer['status']))
+            report.pop('failed_case_ids', None)
 
 
 def _assets(root, build, module):
@@ -167,13 +179,25 @@ def _live_routes(group):
             and all(KEY.fullmatch(k) and k.split(' ', 1)[1].startswith('/api/') for k in routes)
             and isinstance(bodies, dict) and set(bodies) <= {k for k in routes if k.startswith('POST ')},
             '实时接口范围无效')
+    counts = group.get('counts')
+    if counts is not None:
+        require(isinstance(counts, dict) and set(counts) == set(routes)
+                and all(type(v) is int and 1 <= v <= 32 for v in counts.values())
+                and sum(counts.values()) <= 32, '实时请求次数无效')
     allow = {}
     for key in routes:
         options = bodies.get(key, [{}]) if key.startswith('POST ') else [None]
         require(isinstance(options, list) and 0 < len(options) <= 32, '缺少测试请求体')
         if key.startswith('POST '):
             require(all(isinstance(o, dict) for o in options), '仅允许合成对象')
-        allow[key] = {json.dumps(o, sort_keys=True, allow_nan=False) for o in options}
+        encoded = [json.dumps(o, sort_keys=True, allow_nan=False) for o in options]
+        if counts is None:
+            allow[key] = set(encoded)  # Retain legacy approved allowlist semantics.
+        else:
+            if key.startswith('GET '):
+                encoded *= counts[key]
+            require(len(encoded) == counts[key], '请求体与执行次数不一致')
+            allow[key] = Counter(encoded)
     return allow
 
 
@@ -185,8 +209,11 @@ def _forward(sock, allowed, call, hits):
             except ValueError:
                 return
             key = msg.get('key')
-            require(key in allowed and json.dumps(msg.get('body'), sort_keys=True, allow_nan=False) in allowed[key],
-                    '未经批准的接口请求')
+            encoded = json.dumps(msg.get('body'), sort_keys=True, allow_nan=False)
+            require(key in allowed and encoded in allowed[key], '未经批准的接口请求')
+            if isinstance(allowed[key], Counter):
+                require(allowed[key][encoded] > 0, '请求超过已规划次数')
+                allowed[key][encoded] -= 1
             result = call({'key': key, 'body': msg.get('body')})
             hits.append(key)
             _send(sock, result)
@@ -243,9 +270,12 @@ def _browsers(root, build, groups, evidence, report, call=None):
         ids = [item['id'] for item in scenarios]
         require(ids and all(ID.fullmatch(k) for k in ids) and len(set(ids)) == len(ids) and not seen.intersection(ids), '浏览器场景编号非法或重复')
         seen.update(ids)
+        report['failed_case_ids'] = ids
         hits = []
         answer = _play({'files': _assets(root, build, group['module']), 'scenarios': scenarios, 'live': live}, call, hits, allowed)
         require(set(live) == set(hits) and [c['id'] for c in answer['cases']] == ids, '浏览器场景或接口未全部执行')
+        require(all(not any(v.values()) for v in allowed.values() if isinstance(v, Counter)),
+                '已规划的接口请求未全部执行')
         report['live_requests'] += len(hits)
         require(sum(c.get('live_calls',0) for c in answer['cases']) == len(hits), '实时请求证据不符')
         for row, scenario in zip(answer['cases'], scenarios):
@@ -264,6 +294,7 @@ def _browsers(root, build, groups, evidence, report, call=None):
                 stream.write(raw)
             report['browser'].append(dict(id=row['id'], module=group['module'], assertions=row['assertions'],
                                           clicks=row['clicks'], screenshot=target.name, sha256=digest))
+        report.pop('failed_case_ids', None)
 
 
 def verify_journey(root, spec, build, evidence):
@@ -278,7 +309,7 @@ def verify_journey(root, spec, build, evidence):
                 if groups:
                     require(report['live_requests'] > 0, '页面与服务未发生实际交互')
                 require(call({'restart': True}) == {'ready': True}, '重启后健康检查失败')
-                _check_api(call, service['after_restart'], report)
+                _check_api(call, service['after_restart'], report, 'after_restart')
                 report['restarted'] = True
         else:
             _browsers(root, build, groups, evidence, report)

@@ -14,6 +14,9 @@ def _now():
 
 
 def init_schema(conn):
+    # Keep the new-policy pin outside model JSON. No migration or updates to historical jobs.
+    conn.execute('''CREATE TABLE IF NOT EXISTS acceptance_pins (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id), policy TEXT NOT NULL, source_sha256 TEXT NOT NULL)''')
     conn.execute('''CREATE TABLE IF NOT EXISTS design_reviews (
         job_id TEXT PRIMARY KEY REFERENCES jobs(id), source_sha256 TEXT NOT NULL,
         pending_feedback TEXT NOT NULL DEFAULT '', approved_version INTEGER,
@@ -26,6 +29,19 @@ def init_schema(conn):
 
 def source_digest(job_id, requirement, plan):
     return digest(encode([job_id, requirement, plan]))
+
+
+def check_acceptance(conn, job_id, plan, requirement):
+    from core.v4.acceptance_planning import validate_review
+    pin = conn.execute('SELECT policy,source_sha256 FROM acceptance_pins WHERE job_id=?', (job_id,)).fetchone()
+    payload = {k: v for k, v in plan.items() if k != SOURCE_KEY}
+    try:
+        validate_review(payload, requirement, mandatory=pin is not None)
+        if pin and (pin['policy'] != payload['acceptance_policy'] or
+                    pin['source_sha256'] != source_digest(job_id, requirement, payload)):
+            raise ValueError('changed plan')
+    except (KeyError, AttributeError, ValueError, TypeError, RecursionError, OverflowError):
+        raise ReviewConflict('验收规划与原文或已保存版本不一致') from None
 
 
 def register(conn, job_id, plan):
@@ -46,6 +62,7 @@ def _bound(conn, job_id, *, status=None):
             or plan['design_review']['enabled'] is not True or
             source_digest(job_id, row['requirement'], plan) != row['source_sha256']):
         raise ReviewConflict('设计任务的方案或需求已变化')
+    check_acceptance(conn, job_id, plan, row['requirement'])
     return row
 
 
@@ -62,6 +79,7 @@ def next_status(conn, job_id, *, pin=False):
     plan = json.loads(row['plan'])
     if not isinstance(plan, dict) or not isinstance(plan.get('tasks'), list) or not row['requirement'].strip():
         raise ReviewConflict('无效的开发方案')
+    check_acceptance(conn, job_id, plan, row['requirement'])
     if 'design_review' in plan:
         return 'awaiting_start' if _bound(conn, job_id)['approved_version'] else 'design_queued'
     if (conn.execute('SELECT 1 FROM design_reviews WHERE job_id=?', (job_id,)).fetchone()

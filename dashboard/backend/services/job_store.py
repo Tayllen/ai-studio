@@ -274,17 +274,23 @@ class JobStore:
 
             return self.decode(updated)
 
-    def save_plan(self, job_id, plan, project_id=None):
+    def save_plan(self, job_id, plan, project_id=None, *, require_review=False):
 
         plan = tag_plan(plan)
         plan.pop(designs.SOURCE_KEY, None)
 
         with self.connect() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            if 'design_review' not in plan:
-                row = conn.execute('SELECT requirement FROM jobs WHERE id=?', (job_id,)).fetchone()
-                if row:
-                    plan[designs.SOURCE_KEY] = designs.source_digest(job_id, row['requirement'], plan)
+            row = conn.execute('SELECT requirement,status FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if row and row['status'] == 'planning':
+                from core.v4.acceptance_planning import validate_review
+                validate_review(plan, row['requirement'], mandatory=require_review)
+                digest = designs.source_digest(job_id, row['requirement'], plan)
+                if 'acceptance_policy' in plan:
+                    conn.execute('INSERT INTO acceptance_pins(job_id,policy,source_sha256) VALUES (?,?,?)',
+                                 (job_id, plan['acceptance_policy'], digest))
+                if 'design_review' not in plan:
+                    plan[designs.SOURCE_KEY] = digest
 
             cursor = conn.execute("""
                 UPDATE jobs

@@ -26,6 +26,13 @@ PLAN = dict(project_name='demo', targets=['cli'], backend='Python', tasks=[
          deliverables=['backend/main.py'], dependencies=[]),
     dict(id='T2', role='tester', title='check', description='check',
          deliverables=['tests/test_main.py'], dependencies=['T1'])])
+PLAN['acceptance_plan'] = dict(case_count=2, cases=[
+    dict(id=code, name=method, kind=kind, requirements=['REQ0001'], action=action, expected=expected,
+         development_tasks=['T1'], implementation_files=['backend/main.py'], test_tasks=['T2'],
+         test_file='tests/test_main.py', test_method=method)
+    for code, kind, method, action, expected in [
+        ('AC01', 'normal', 'test_input', '提交示例输入', '返回解析后的示例'),
+        ('AC02', 'negative', 'test_empty', '提交空输入', '拒绝并返回明确错误')]])
 START = {'type': 'turn.started'}
 FINISH = {'type': 'turn.completed', 'usage': {'input_tokens': 11, 'output_tokens': 20}}
 ANSWER = {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': json.dumps(PLAN)}}
@@ -101,6 +108,68 @@ class ManagerPlanningTest(unittest.TestCase):
         self.assertEqual(job['status'], 'awaiting_approval')
         self.assertEqual(job['plan']['tasks'], PLAN['tasks'])
         self.assertIsNone(self.store.claim_next())
+
+    def test_one_replan_keeps_original_and_only_corrected_plan(self):
+        first = dict(tasks=PLAN['tasks'], acceptance={'review': {'status': 'ready'}},
+                     irrelevant='private-model-response')
+        with patch.object(planning.LimitedModelRouter, 'invoke', side_effect=[
+                json.dumps(first), json.dumps(dict(PLAN, approved=True, design_review={'enabled': True}))]) as ask:
+            job = self.run_job()
+        self.assertEqual(ask.call_count, 2)
+        self.assertTrue(all(c.args[0] == 'manager' for c in ask.call_args_list))
+        prompt = ask.call_args.args[1]
+        for text in ['missing_cases', 'REQ0001', self.job['requirement'], 'service_plan']:
+            self.assertIn(text, prompt)
+        self.assertNotIn('private-model-response', prompt)
+        self.assertEqual(job['status'], 'awaiting_approval')
+        self.assertNotIn('approved', job['plan'])
+        self.assertNotIn('design_review', job['plan'])
+        self.assertEqual(job['plan']['acceptance']['review']['attempts'], 2)
+        self.assertTrue(self.store.approve(self.job_id))
+        self.assertEqual(self.store.get(self.job_id)['status'], 'awaiting_start')
+        self.assertIsNone(self.store.claim_next())
+
+    def test_two_misses_no_plan_or_automatic_third_attempt(self):
+        with patch.object(planning.LimitedModelRouter, 'invoke', return_value=json.dumps(
+                dict(tasks=PLAN['tasks'], private='private-model-response'))) as ask:
+            row = self.run_job()
+        self.assertEqual(ask.call_count, 2)
+        self.assertIsNone(row['plan'])
+        self.assertEqual(row['status'], 'failed')
+        self.assertFalse(self.store.approve(self.job_id))
+        self.assertIsNone(self.store.claim_next())
+        self.assertFalse((self.tmp/'logs/manager_v3_plan.json').exists())
+        self.assertEqual(row['result']['review']['attempts'], 2)
+        self.assertEqual(row['result']['review']['status'], 'blocked')
+        self.assertEqual(row['result']['routing']['role'], 'manager')
+        self.assertNotIn('private-', json.dumps(row['result']))
+        self.assertTrue(self.store.retry(self.job_id))
+        self.assertEqual(self.store.get(self.job_id)['status'], 'queued')
+
+    def test_cancel_between_draft_and_correction(self):
+        def cancel(*_):
+            self.assertTrue(self.store.cancel(self.job_id))
+            return json.dumps(dict(tasks=PLAN['tasks']))
+        with patch.object(planning.LimitedModelRouter, 'invoke', side_effect=cancel) as ask:
+            row = self.run_job()
+        ask.assert_called_once()
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertIsNone(row['plan'])
+        self.assertIsNone(row['result'])
+
+    def test_unsafe_path_is_never_a_replanning_trigger(self):
+        bad = dict(tasks=[dict(PLAN['tasks'][0], deliverables=['backend/.env'])])
+        with patch.object(planning.LimitedModelRouter, 'invoke', return_value=json.dumps(bad)) as ask:
+            row = self.run_job()
+        ask.assert_called_once()
+        self.assertIsNone(row['plan'])
+        self.assertIn('交付路径不允许', row['error'])
+
+    def test_new_worker_cannot_save_unmarked_plan(self):
+        with patch.object(self.worker.adapter, 'plan', return_value=PLAN):
+            row = self.run_job()
+        self.assertEqual(row['status'], 'failed')
+        self.assertIsNone(row['plan'])
 
     def test_process_deadline_no_auto_retry_and_no_partial_plan(self):
         system_config.save_config(dict(system_config.DEFAULTS, CODEX_PLANNING_TIMEOUT=2400))

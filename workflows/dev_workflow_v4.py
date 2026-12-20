@@ -108,6 +108,12 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                accept_existing=False, new_release=False, control=None):
     if type(max_workers) is not int or not 1 <= max_workers <= MAX_WORKERS:
         raise ValueError('非法并发数量')
+    from core.v4.acceptance_planning import validate_review
+    from core.v4 import repair_routing
+    try:
+        validate_review(plan, requirement)
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
+        return {'success': False, 'status': 'verification_incomplete', 'routing': repair_routing.handoff('mapping')}
     tasks = _checked_tasks(store, plan)
     if plan.get('design_review'):
         load_approved(project_path, plan)
@@ -129,7 +135,10 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
         readiness = preflight(plan, requirement=requirement)
         can_reuse = not (new_release or accept_existing) and all(t['status'] == 'completed' for t in tasks)
         if readiness['blockers'] and not can_reuse:
-            return {'success': False, 'status': 'environment_unavailable', 'acceptance': readiness}
+            route = repair_routing.preflight(readiness)
+            return {'success': False, 'status': ('verification_incomplete' if route['kind'] == 'planning'
+                                                 else 'environment_unavailable'),
+                    'acceptance': readiness, 'routing': route}
         saver = ProjectSaver(store)
         journal = RunJournal(store, plan, requirement, control, reviewed=reviewed,
                              new_release=new_release, accept_existing=accept_existing)
@@ -189,7 +198,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                 boundary('verifying')
                 if stage_callback:
                     stage_callback('verifying')
-                pipeline = DeliveryPipeline(expected_outputs=verified, approved_requirement=requirement)
+                pipeline = DeliveryPipeline(expected_outputs=verified, approved_requirement=requirement,
+                                            approved_plan=plan)
                 report = pipeline.run(Path(project_path), **options)
         except StopWorkflow as stop:
             return {'route': stop.action}

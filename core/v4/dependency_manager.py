@@ -2,8 +2,7 @@ import re
 import unicodedata
 
 from pathlib import PurePosixPath
-from core.v3.task_executor import SCOPES
-from core.v4.file_policy import safe_source_path
+from core.v4.file_policy import SCOPES, safe_source_path
 
 
 class UnsafeDeliverable(ValueError):

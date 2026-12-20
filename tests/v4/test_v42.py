@@ -234,7 +234,11 @@ class IntegrationTests(unittest.TestCase):
         path = root / 'backend/main.py'
         path.write_text('value=1')
         quality, router = Mock(), Mock()
-        failure = {'status': 'failed', 'diagnosis': {'repairable': True, 'language': 'python'}}
+        (root/'docs').mkdir()
+        (root/'docs/project_v3.json').write_text(json.dumps(PLAN))
+        failure = {'status': 'failed', 'relative_path': 'backend',
+                   'diagnosis': {'repairable': True, 'error_type':'undefined_symbol', 'language': 'python',
+                                 'locations': [{'file': '/workspace/backend/main.py', 'line':1}]}}
         quality.run.side_effect = [{'status': 'test_failed', 'success': False, 'tests': {'modules': [failure]}},
                                    {'status': 'passed', 'success': True}]
         router.invoke.return_value = json.dumps({'files': [{'path': 'backend/main.py', 'content': 'value=2'}]})
@@ -246,6 +250,9 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaises(StopWorkflow):
                 RepairEngine(router, quality).run(root)
         self.assertEqual(path.read_text(), 'value=1')
+        router.invoke.assert_called_once()
+        self.assertEqual(json.loads(router.invoke.call_args.args[1])['task_id'], 'api')
+        self.assertEqual(quality.run.call_count, 2)
 
     def subprocess_run(self, action):
         code = '''

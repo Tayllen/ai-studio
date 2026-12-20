@@ -41,6 +41,7 @@ class PlanningActivity:
     @contextmanager
     def observe(self, model):
         self.model = model if isinstance(model, str) and MODEL.fullmatch(model) else 'default'
+        self.events, self.last_event, self.phase, self.next_check = 0, None, 'starting', 0
         self.start = time.monotonic()
         self._publish(self.start)
         try:
@@ -86,6 +87,10 @@ class PlanningActivity:
         if now < self.next_check:
             return False
         self.next_check = now + 0.5
+        return self.cancel_requested()
+
+    def cancel_requested(self):
+        # Unthrottled boundary check between two manager calls. No telemetry outside observe().
         # No parsing the plan or waiting for the normal 15s JobStore busy timeout.
         try:
             with closing(sqlite3.connect(self.db_path.resolve().as_uri() + '?mode=ro',

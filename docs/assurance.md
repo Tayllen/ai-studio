@@ -7,7 +7,7 @@
 - 已批准的 `docs/project_v3.json` 有 `acceptance_plan.cases` / `case_count`、`verification_suite` 或包含原生、微信、设备标记时，使用 `v44e`。实际源码带这些终端标记也启用；审批里有而源码缺失时阻止降级。旧 `v41` / `v44` 不作为扩展版本复用。原有测试数和禁止跳过规则仍独立生效，无法精确计数时不放行。
 - 规划里用 `tasks[].requirements` 和 `prd.modules[].requirements` 声明编号。原文的行首编号（如 `R01 `、`REQ01:`、`AC01：`，1–3 个大写字母和两位数字，允许列表前缀）用于反查，正文引用不计。若原文有 AC 编号却没有相应场景、结构化规划少了原文编号、任务或文件归属无效，预检报告 `traceability`。不识别所有自由文本；未编号的需求仍要人工核对。
 - `acceptance_plan` 中 1–256 个场景，`case_count` 若有须相等。每个场景有唯一 `id`、需求数组 `requirements`、`development_tasks`、`implementation_files`、`test_tasks`、`test_file`、`expected`。同前缀等宽闭区间可写 `T038-T064`。每个文件只能有一个任务负责；测试文件归 tester。额外实现文件负责人单列。关联不是运行，运行不是业务批准。未关联项会列出，交付前必须逐一解决。
-- `docs/requirements.md`、规划、代码、测试和锁文件都参与源码指纹。历史审批不改写。若已触发扩展验收且计划未内嵌 `verification_suite`，操作员可在 `workspace/.assurance/suites/<项目ID>/<规划文件原始字节SHA256>.json` 放入经审核的同结构补充场景。它不能替代原计划或移除既有约束，变更后不能复用旧结果。
+- `docs/requirements.md`、规划、代码、测试和锁文件都参与源码指纹。历史审批不改写。仅对未启用 [source-v1](acceptance-planning.md) 的历史审批，若已触发扩展验收且计划未内嵌 `verification_suite`，操作员可在 `workspace/.assurance/suites/<项目ID>/<规划文件原始字节SHA256>.json` 放入经审核的同结构补充场景。它不能替代原计划或移除既有约束，变更后不能复用旧结果。
 
 ## 2. 服务、浏览器和第三方仿真
 

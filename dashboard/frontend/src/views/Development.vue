@@ -4,6 +4,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Rocket, Plus, ClipboardList } from 'lucide-vue-next'
 import { api } from '../services/api'
 import { jobFailure, publicFailure, taskId } from '../utils/jobFailure'
+import { blocksApproval, detailJson, planAcceptance } from '../utils/planAcceptance'
+import PlanAcceptance from '../components/PlanAcceptance.vue'
 import { rememberSubmitted, useMonitorProjects } from '../services/monitorProjects'
 
 const emit = defineEmits<{ 'open-design': [jobId: string] }>()
@@ -15,6 +17,7 @@ const jobs = ref<any[]>([])
 const detail = ref<any>(null)
 const detailPanel = ref<HTMLElement | null>(null)
 const failure = computed(() => jobFailure(detail.value))
+const acceptance = computed(() => planAcceptance(detail.value))
 const submitting = ref(false)
 const starting = ref('')
 const dialog = ref(false)
@@ -324,6 +327,27 @@ async function openDetail(row: any) {
   }
 }
 
+function approvalBlocked(row: any) {
+  return blocksApproval(row) || (detail.value?.id === row.id && blocksApproval(detail.value))
+}
+
+// An open confirmation can outlive a poll. Never approve against another
+// revision, a newly blocked review, or the detail of an unrelated selection.
+function checkApproval(job: any) {
+  const row = jobs.value.find(item => item.id === job.id)
+  const current = detail.value?.id === job.id ? detail.value : null
+  if (approvalBlocked(job) || blocksApproval(row)) {
+    ElMessage.warning('规划验收尚未就绪，不能审批。请在「详情」查看具体问题。')
+    return false
+  }
+  if ([job, row, current].some(item => item && (item.status !== 'awaiting_approval' ||
+      (job.updated_at && item.updated_at && item.updated_at !== job.updated_at)))) {
+    ElMessage.warning('任务状态已更新，请重新查看任务详情')
+    return false
+  }
+  return true
+}
+
 const confirmations = {
   retry: '规划或原型设计失败时，重试可能再次调用模型。开发阶段的重试只会回到「待启动开发」，需要重新授权启动。确认重试？',
   pause: '停止派发新任务。已发出的调用或容器会在安全边界结束，然后保存检查点。',
@@ -335,20 +359,23 @@ async function action(job: any, name: 'approve' | keyof typeof confirmations) {
   if ((designStages.includes(job.status) || job.status === 'awaiting_start') && name !== 'cancel') return
 
   const version = selectionVersion
-  let plan = job.plan
-  // Queue summaries may omit the plan, but the approval prompt needs its review flag.
-  if (name === 'approve' && !plan) {
-    try {
-      const current = await api('/api/jobs/' + job.id)
-      if (stopped || version !== selectionVersion || current.id !== job.id) return
-      if (current.status !== 'awaiting_approval') {
-        ElMessage.warning('任务状态已更新，请重新查看任务详情')
+  let candidate = job
+  if (name === 'approve') {
+    if (!checkApproval(job)) return
+    // The queue normally omits both plan and result. Keep the complete job:
+    // a failed planning review can exist on result alone.
+    if (!job.plan) {
+      try {
+        candidate = await api('/api/jobs/' + encodeURIComponent(job.id))
+        if (stopped || version !== selectionVersion || candidate.id !== job.id || !checkApproval(candidate)) return
+        if (!candidate.plan) {
+          ElMessage.warning('尚无可审批的开发方案，请查看任务详情')
+          return
+        }
+      } catch {
+        if (!stopped && version === selectionVersion) ElMessage.error('无法读取开发方案，请稍后重试')
         return
       }
-      plan = current.plan
-    } catch {
-      ElMessage.error('无法读取开发方案，请稍后重试')
-      return
     }
   }
 
@@ -356,7 +383,7 @@ async function action(job: any, name: 'approve' | keyof typeof confirmations) {
 
     await ElMessageBox.confirm(
       name === 'approve'
-        ? (needsDesignReview(plan) ? `确认此规划？${designFlow}` : '确认此规划？确认后进入「待启动开发」，不会自动开工。')
+        ? (needsDesignReview(candidate.plan) ? `确认此规划？${designFlow}` : '确认此规划？确认后进入「待启动开发」，不会自动开工。')
         : confirmations[name],
       '操作确认', { confirmButtonText: '确认', cancelButtonText: '取消' }
     )
@@ -368,6 +395,7 @@ async function action(job: any, name: 'approve' | keyof typeof confirmations) {
   try {
 
     if (stopped || version !== selectionVersion) return
+    if (name === 'approve' && !checkApproval(candidate)) return
     const updated = await post(`/api/jobs/${encodeURIComponent(job.id)}/${name}`)
     if (!updated || stopped || version !== selectionVersion || updated.id !== job.id) return
     applyUpdate(updated)
@@ -475,6 +503,8 @@ onUnmounted(() => {
               v-if="row.status === 'awaiting_approval'"
               link
               type="success"
+              :disabled="approvalBlocked(row)"
+              :title="approvalBlocked(row) ? '规划验收未就绪，请查看详情' : undefined"
               @click.stop="action(row, 'approve')"
             >
               确认规划
@@ -555,7 +585,7 @@ onUnmounted(() => {
         <el-button type="primary" :loading="starting === detail.id" :disabled="!!starting"
           @click="startDevelopment(detail)"><Rocket :size="16" />启动开发</el-button>
       </div>
-      <div v-else-if="(detail.status === 'awaiting_approval' && needsDesignReview(detail.plan)) || designStages.includes(detail.status)" class="design-review">
+      <div v-else-if="(detail.status === 'awaiting_approval' && !blocksApproval(detail) && needsDesignReview(detail.plan)) || designStages.includes(detail.status)" class="design-review">
         <el-alert
           :title="detail.status === 'awaiting_design' ? '原型已生成，请前往设计中心确认' : '视觉方案确认流程'"
           :description="designFlow"
@@ -567,6 +597,8 @@ onUnmounted(() => {
           <el-button type="danger" plain @click="action(detail, 'cancel')">取消任务</el-button>
         </div>
       </div>
+
+      <PlanAcceptance v-if="acceptance" :key="'acceptance-' + detail.id" :view="acceptance" />
 
       <section v-if="workflow" class="workflow-panel">
         <div class="workflow-title">
@@ -623,7 +655,7 @@ onUnmounted(() => {
       <h3>开发方案</h3>
 
       <pre>{{ detail.plan
-        ? JSON.stringify(detail.plan, null, 2)
+        ? detailJson(detail.plan, 'plan')
         : '尚未生成开发方案' }}</pre>
 
       <!-- The bounded failure panel replaces the raw diagnostic payload. -->
@@ -631,7 +663,7 @@ onUnmounted(() => {
 
         <h3>执行结果</h3>
 
-        <pre>{{ JSON.stringify(detail.result, null, 2) }}</pre>
+        <pre>{{ detailJson(detail.result, 'result') }}</pre>
 
       </template>
 

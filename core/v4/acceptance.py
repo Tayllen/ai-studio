@@ -129,6 +129,8 @@ def preflight(plan, available=None, *, requirement=None):
                 s['role'] in ('android','ios') and s['target'] == module['relative_path'] for s in stations):
             blockers['native'] = '缺少对应原生工程，不能只验证 Dart 源码'
     try:
+        from core.v4.acceptance_planning import validate_review
+        validate_review(plan, requirement)
         trace = matrix(plan, requirement)
         summary = dict(cases=len(trace['cases']), requirements=len(trace['requirements']),
                        unmapped=trace['unmapped'], status='not_run')
@@ -143,8 +145,14 @@ def plan_project(requirement):
     from agents.manager.planning import ManagerPlanner
     available = inventory()
     plan = ManagerPlanner().plan(requirement, acceptance=available)
-    plan["acceptance"] = preflight(plan, available, requirement=requirement)
+    from core.v4.acceptance_planning import validate_review
+    validate_review(plan, requirement)
+    readiness = preflight(plan, available, requirement=requirement)
+    if 'acceptance_policy' in plan:
+        readiness['review'] = plan['acceptance']['review']
+    plan['acceptance'] = readiness
     rules = rules_for(requirement)
     if rules:
         plan["acceptance"]["test_policy"] = rules
+    validate_review(plan, requirement)
     return plan

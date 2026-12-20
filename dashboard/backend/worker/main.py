@@ -13,6 +13,7 @@ from dashboard.backend.worker import design
 from core.v4.process_lock import execution_lock, GLOBAL_LOCK
 from core.v4.dependency_manager import UnsafeDeliverable
 from core.v4.file_policy import UnsafeTemplate
+from core.v4.acceptance_planning import PlanningIncomplete
 from providers.failures import ProviderFailure
 from providers.model_router import manager_planning
 from providers.planning_process import PlanningCancelled
@@ -79,7 +80,7 @@ class Worker:
                 self.store.save_plan(
                     job_id,
                     plan,
-                    project_id=job["project_id"],
+                    project_id=job["project_id"], require_review=True,
                 )
 
                 print(
@@ -133,6 +134,9 @@ class Worker:
                     result["status"],
                     flush=True,
                 )
+
+        except PlanningIncomplete as error:
+            self.store.finish(job_id, success=False, result=error.result(), error=str(error))
 
         except PlanningCancelled:
             # finish resolves the existing cancel_requested state, never a retry.

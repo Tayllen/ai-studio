@@ -8,6 +8,7 @@ from core.v4 import receipts, target_matrix, traceability
 from core.v4.project_detector import capability_gaps
 from core.v4.workspace_manager import WorkspaceManager
 from core.v4.requirement_gate import approved_text
+from core.v4.acceptance_planning import validate_review
 
 PLAN = 'docs/project_v3.json'
 MAX_PLAN = 2 * 1024**2
@@ -16,7 +17,7 @@ POLICY = 'v44e'
 
 def structured(plan):
     ac = plan.get('acceptance_plan')
-    return ('verification_suite' in plan or isinstance(ac,dict) and ('cases' in ac or 'case_count' in ac))
+    return ('acceptance_policy' in plan or 'verification_suite' in plan or isinstance(ac,dict) and ('cases' in ac or 'case_count' in ac))
 
 
 def read_plan(root, hashes):
@@ -55,6 +56,8 @@ def policy(root, hashes):
 def _suite(root, plan, hashes):
     if 'verification_suite' in plan:
         spec = plan['verification_suite']
+    elif 'acceptance_policy' in plan:
+        return None  # New plans are self-contained; no late substitution via supplements.
     elif PLAN in hashes and receipts.IDENT.fullmatch(root.name):
         # Historical approvals stay immutable; a trusted, plan-scoped supplement can add scenarios.
         path = receipts.STORE / 'suites' / root.name / (hashes[PLAN] + '.json')
@@ -66,6 +69,9 @@ def _suite(root, plan, hashes):
         return None
     if not isinstance(spec,dict) or not spec or set(spec)-{'service','browsers'}:
         raise ValueError('联调配置无效')
+    if ('acceptance_policy' not in plan and isinstance(spec.get('service'), dict)
+            and 'storage' in spec['service']):
+        raise ValueError('历史配置不能取消数据库验收')
     return spec
 
 
@@ -80,7 +86,9 @@ def requirements(plan, hashes):
 
 def start(root, hashes, paths):
     plan = read_plan(root, hashes)
-    trace = traceability.matrix(plan, approved_text(root, hashes))
+    text = approved_text(root, hashes)
+    validate_review(plan, text)
+    trace = traceability.matrix(plan, text)
     if not enabled(plan, hashes):
         return None, {}
     source = WorkspaceManager.fingerprint(hashes)
@@ -162,6 +170,7 @@ def valid_summary(proof, plan, hashes, requirement=None):
             return False
         if not set(_planned_targets(plan)) <= set(target_matrix.targets(hashes)):
             return False
+        validate_review(plan, requirement)
         matrix = traceability.matrix(plan, requirement)
         cases = len(matrix['cases'])
         targets = len(target_matrix.targets(hashes))

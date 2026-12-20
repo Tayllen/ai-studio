@@ -119,9 +119,14 @@ def run():
 
     config = read()
     server, counts = simulator(config['simulate'])
-    env = dict(os.environ, STUDIO_SQLITE=str(db), DATABASE_URL='sqlite:///' + str(db),
+    env = dict(os.environ,
                STUDIO_SIMULATOR_URL='http://127.0.0.1:' + str(server.server_port),
                STUDIO_ENV='test', HOST='127.0.0.1', PORT='8000', PYTHONDONTWRITEBYTECODE='1')
+    if config['tables']:
+        env.update(STUDIO_SQLITE=str(db), DATABASE_URL='sqlite:///' + str(db))
+    else:
+        env.pop('STUDIO_SQLITE', None)
+        env.pop('DATABASE_URL', None)
     kwargs = dict(env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                   stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
     proc = None
@@ -167,7 +172,9 @@ def run():
             if job.get('finish'):
                 stop()
                 proc = None
-                send({'tables': database(db, config['tables']), 'simulated': counts})
+                if not config['tables'] and (db.exists() or db.is_symlink()):
+                    raise ValueError('unexpected SQLite usage')
+                send({'tables': database(db, config['tables']) if config['tables'] else {}, 'simulated': counts})
                 break
             if job.get('restart'):
                 stop()

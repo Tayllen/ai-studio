@@ -138,6 +138,10 @@ export function jobFailure(job: Record<string, unknown> | null) {
   if (job.status === 'failed' && result?.status === 'integrity_failed') {
     return { title: '交付文件完整性检查失败', integrity: integrityReport(result), message: '' }
   }
+  if (job.status === 'failed' && result?.status === 'planning_incomplete') {
+    return { title: '验收规划不完整', integrity: null,
+      message: '未生成可审批的开发方案。请核对规划问题，需重新规划时可在任务队列手动重试。' }
+  }
   if (job.status === 'failed' && result?.status === 'environment_unavailable') {
     return { title: '验收环境未就绪', message: environmentFailure(result.acceptance), integrity: null }
   }

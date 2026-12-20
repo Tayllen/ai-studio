@@ -170,16 +170,20 @@ class DockerAcceptanceTests(unittest.TestCase):
         self.root = adapter.initialize_project(job)
         def message(name, content):
             return json.dumps({'files': [{'path': name, 'content': content}]})
-        fixed = 'value=42\n'
-        responses = [message('backend/main.py', 'value=0\n'),
-                     message('tests/test_main.py', 'import unittest\nfrom backend.main import value\n'
-                             'class API(unittest.TestCase):\n def test_value(self): self.assertEqual(value, 42)\n'),
+        # A real source frame, not just a test expectation, is required for automatic repair.
+        fixed = 'def get_value(): return 42\n'
+        responses = [message('backend/main.py', 'def get_value(): return missing_value\n'),
+                     message('tests/test_main.py', 'import unittest\nfrom backend.main import get_value\n'
+                             'class API(unittest.TestCase):\n def test_value(self): self.assertEqual(get_value(), 42)\n'),
                      message('backend/main.py', fixed)]
         with patch('core.v4.model_limiter.LimitedModelRouter.invoke', side_effect=responses) as local:
             first = adapter.execute(job, self.root, lambda stage: None)
             self.assertEqual(first.get('repair_status'), 'repaired', first)
             self.assertTrue(first['success'], first)
             self.assertEqual(local.call_count, 3)
+        self.assertEqual(first['routing']['task_id'], 'api')
+        self.assertEqual(local.call_args.args[0], 'backend')
+        self.assertEqual(json.loads(local.call_args.args[1])['allowed_files'], ['backend/main.py'])
         task = next(t for t in TaskStore(self.root).get_tasks() if t['id'] == 'api')
         digest = json.loads(task['result'])['deliverable_sha256']['backend/main.py']
         self.assertEqual(digest, hashlib.sha256(fixed.encode()).hexdigest())
@@ -188,6 +192,28 @@ class DockerAcceptanceTests(unittest.TestCase):
         self.assertTrue(resumed['reused'])
         self.assertEqual(first['delivery']['release_id'], resumed['delivery']['release_id'])
         self.assertEqual(len(list((self.base / 'logs/quality').glob('*.json'))), 2)
+
+    def test_assertion_only_routes_to_tester_without_source_change(self):
+        tasks = [dict(id='api', title='api', description='demo', role='backend', dependencies=[],
+                      deliverables=['backend/main.py']),
+                 dict(id='qa', title='qa', description='demo', role='tester', dependencies=['api'],
+                      deliverables=['tests/test_main.py'])]
+        job = dict(id='job_0123456789abcdef', plan={'tasks':tasks}, requirement='offline assertion', project_id=None)
+        adapter = development.DevelopmentAdapter()
+        self.root = adapter.initialize_project(job)
+        files = {'backend/main.py':'value=0\n', 'tests/test_main.py':'import unittest\nfrom backend.main import value\n'
+                 'class API(unittest.TestCase):\n def test_value(self): self.assertEqual(value, 42)\n'}
+        answers = [json.dumps({'files':[{'path':name,'content':body}]}) for name, body in files.items()]
+        with patch('core.v4.model_limiter.LimitedModelRouter.invoke', side_effect=answers) as local:
+            result = adapter.execute(job, self.root, lambda stage: None)
+        self.assertFalse(result['success'])
+        self.assertEqual(local.call_count, 2)  # generation only
+        self.assertEqual(result['routing']['task_id'], 'qa')
+        self.assertEqual(result['routing']['kind'], 'test')
+        self.assertFalse(result['routing']['automatic'])
+        for name, data in files.items():
+            self.assertEqual((self.root/name).read_text(), data)
+        self.assertFalse(list((self.base/'artifacts').glob('*/release_*')))
 
     def test_mixed_html_contract_and_python(self):
         self.put({'frontend/web/index.html': '<!doctype html><title>Offline</title>\n',

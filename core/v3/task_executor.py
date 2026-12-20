@@ -6,7 +6,7 @@ from pathlib import Path
 
 from providers.model_router import ModelRouter
 from providers.failures import ProviderFailure, from_exception
-from core.v4.file_policy import UnsafeTemplate, is_env_template, safe_source_path
+from core.v4.file_policy import SCOPES, UnsafeTemplate, is_env_template, safe_source_path
 from core.v4.run_control import StopWorkflow, boundary, generation_event
 from core.v3.generation import (
     GenerationError, RETRYABLE, parse_envelope, checked_python,
@@ -22,17 +22,6 @@ from core.v3.validator import (
     validate_deliverables,
     valid_file_body,
 )
-
-
-SCOPES = {
-    "designer": "design/",
-    "frontend_app": "frontend/app/",
-    "frontend_web": "frontend/web/",
-    "frontend_h5": "frontend/h5/",
-    "frontend_admin": "frontend/admin/",
-    "backend": "backend/",
-    "tester": "tests/"
-}
 
 
 class TaskExecutor:

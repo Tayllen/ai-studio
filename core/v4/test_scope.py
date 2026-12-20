@@ -32,7 +32,11 @@ def _named_target(file, harness, choices):
 
 def resolve_test_modules(project_path, modules):
     root = Path(project_path).resolve()
-    paths = ProjectDetector(root).paths()
+    return assign_test_modules(root, ProjectDetector(root).paths(), modules)
+
+
+def assign_test_modules(root, paths, modules):
+    """Planning and execution must resolve the same exact test path to one product."""
     tests = Path('tests')
     products = { (m['language'], Path(m['relative_path'])): m for m in modules
                  if not Path(m['relative_path']).is_relative_to(tests) }

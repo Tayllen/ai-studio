@@ -23,6 +23,13 @@ def manager_planning(activity):
         _planning.reset(token)
 
 
+def check_planning_cancelled():
+    activity = _planning.get()
+    if activity is not None and activity.cancel_requested():
+        from providers.planning_process import PlanningCancelled
+        raise PlanningCancelled()
+
+
 class ModelRouter:
 
     def __init__(self):

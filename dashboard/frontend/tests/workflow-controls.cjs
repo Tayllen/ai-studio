@@ -9,11 +9,16 @@ const filename = path.join(__dirname, '../src/views/Development.vue')
 const { descriptor, errors } = parse(fs.readFileSync(filename, 'utf8'), { filename })
 assert.deepEqual(errors, [])
 compileScript(descriptor, { id: 'fixture', inlineTemplate: true })
-const diagnostics = {}
-const helper = fs.readFileSync(path.join(__dirname, '../src/utils/jobFailure.ts'), 'utf8')
-new Function('exports', ts.transpileModule(helper, { compilerOptions: {
-  module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022
-} }).outputText)(diagnostics)
+function helper(name, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, `../src/utils/${name}.ts`), 'utf8')
+  const exports = {}
+  new Function('exports', 'require', ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022
+  } }).outputText)(exports, key => { assert(Object.hasOwn(imports, key), key); return imports[key] })
+  return exports
+}
+const diagnostics = helper('jobFailure')
+const planning = helper('planAcceptance', { './jobFailure': diagnostics, './workflow': helper('workflow') })
 const source = compileScript(descriptor, { id: 'fixture' }).content
 const javascript = ts.transpileModule(source, { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022
@@ -38,6 +43,8 @@ let currentJob = job, rejected = false
 const data = { thread: 'test-thread', nodes: [], events: [], checkpoints: [], completed: 1, total: 2 }
 const imports = {
   '../utils/jobFailure': diagnostics,
+  '../utils/planAcceptance': planning,
+  '../components/PlanAcceptance.vue': { default: {} }, // real SFC mounted in development-errors.test.mjs
   vue: { ...vue, onMounted: () => {}, onUnmounted: fn => { cleanup = fn } },
   'element-plus': {
     ElMessage: { error: e => failures.push(e), warning: e => warnings.push(e), success() {} },
@@ -62,6 +69,9 @@ async function request(url, options) {
   if (start) {
     assert.deepEqual(JSON.parse(options.body), { updated_at:job.updated_at })
     if (key !== 'fixture') return { ok:false, status:401, json:async()=>({detail:key}) }
+  }
+  if (url.endsWith('/retry') && currentJob.result?.status === 'planning_incomplete' && currentJob.plan === null) {
+    return { ok: true, json: async () => ({ ...currentJob, status: 'queued', result: null, error: null }) }
   }
   const status = url.endsWith('/pause') ? 'pause_requested' : url.endsWith('/cancel') ? 'cancelled'
     : url.endsWith('/approve') && currentJob.plan?.design_review?.enabled === true ? 'design_queued' : start ? 'approved' : 'awaiting_start'
@@ -169,6 +179,116 @@ function checkFailures(vm) {
   vm.detail.value = null; assert.equal(vm.failure.value,null)
   assert.equal(posts.length,0); assert.equal(prompts.length,0); assert.equal(confirmations.length,0)
 }
+async function checkPlanning(vm) {
+  const { planAcceptance, blocksApproval, detailJson } = planning
+  const summary = { ...job, status:'awaiting_approval' }
+  const review = { version:1, status:'ready', attempts:1, requirements:3, mapped:3, cases:2,
+    service:false, browsers:0, issues:[] }
+  const issue = { code:'owner', message:'实现文件的责任任务与场景所列开发任务不一致。',
+    tasks:['T01','T02'], requirements:['R01-R03'], cases:['AC01'] }
+  const blocked = { ...review, status:'blocked', attempts:2, mapped:1, issues:[issue] }
+  const example = { id:'AC01', name:'新增/修改', requirements:['R01-R03'], test_file:'tests/合同.test.js',
+    test_method:'cart: save item', expected:'显示已保存的条目', internal:'PRIVATE_FIXTURE' }
+  const plan = { acceptance:{review, keep:true}, acceptance_plan:{cases:[example], case_count:1}, tasks:[] }
+  const ready = { ...summary, plan, result:{review:blocked} }
+  const stopped = { ...summary, plan:{acceptance:{review:blocked}, design_review:{enabled:true}}, result:{review} }
+  const route = { kind:'planning', role:'manager', task_id:null, case_ids:['AC01'],
+    reason:'请项目经理修正验收规划，未生成可审批的开发方案。', automatic:false }
+  const failed = { ...summary, status:'failed', plan:null, error:'PRIVATE_FIXTURE',
+    result:{status:'planning_incomplete',review:blocked,routing:route} }
+  assert.equal(planAcceptance({ ...summary, plan:{tasks:[]} }),null)
+  assert.equal(blocksApproval({ ...summary, plan:{acceptance:{}} }),false)
+  assert.equal(planAcceptance({ ...summary, plan:{acceptance_plan:plan.acceptance_plan} }).review,null)
+  const before = structuredClone(ready)
+  const presentation = planAcceptance(ready)
+  assert.equal(presentation.review.state,'ready'); assert.equal(blocksApproval(ready),false)
+  assert.deepEqual([presentation.review.service,presentation.review.browsers],[false,0])
+  assert.deepEqual(presentation.cases,[{id:'AC01',name:'新增/修改',requirements:'R01-R03',
+    action:'',developers:'',testers:'',file:example.test_file,method:example.test_method,expected:example.expected}])
+  assert.deepEqual(JSON.parse(detailJson(plan,'plan')), {acceptance:{keep:true}, acceptance_plan:{case_count:1}, tasks:[]})
+  assert.deepEqual(JSON.parse(detailJson(failed.result,'result')), {status:'planning_incomplete'})
+  assert.deepEqual(ready,before)
+  assert.equal(blocksApproval(stopped),true)
+  assert.equal(blocksApproval(failed),true)
+  assert.equal(planAcceptance(stopped).review.state,'blocked')
+  assert.deepEqual(planAcceptance(failed).review.issues,[{message:issue.message,requirements:'R01-R03',tasks:'T01、T02',cases:'AC01'}])
+  for (const value of [false, [], 'ready', {...review,version:2}, {...review,attempts:3}, {...review,issues:[issue]},
+    {...review,mapped:4}, {...review,mapped:1}, {...review,cases:0}, {...review,cases:-1}, {...review,service:'true'}, {...review,browsers:null}]) {
+    const malformed = {plan:{acceptance:{review:value}}, result:{review}}
+    assert.equal(planAcceptance(malformed).review.state,'unknown'); assert(blocksApproval(malformed))
+  }
+  assert(blocksApproval({plan:{acceptance_policy:'source-v1'}}))
+  assert(blocksApproval({plan:{acceptance_policy:'source-v1'}, result:{review}}))
+  assert(blocksApproval({...ready,plan:{...plan,acceptance_policy:'source-v1'}})) // case_count != review.cases
+  const strict = {...plan, acceptance_policy:'source-v1', acceptance:{review:{...review,sources:[{id:'R01',line:3,part:1}]}},
+    acceptance_plan:{case_count:2,cases:[{...example,action:'填写后提交',development_tasks:['T01'],test_tasks:['T02']},{id:'AC02'}]}}
+  assert(!blocksApproval({plan:strict}))
+  assert.deepEqual(planAcceptance({plan:strict}).review.sources,['R01 · 第 3 行第 1 段'])
+  assert.equal(planAcceptance({plan:strict}).cases[0].action,'填写后提交')
+  assert.equal(planAcceptance({plan:strict}).cases[0].developers,'T01')
+  assert.equal(planAcceptance({plan:strict}).cases[0].testers,'T02')
+  assert.equal(planAcceptance({result:{review:{...blocked,attempts:0}}}).review.attempts,null)
+  for (const [kind,role,name] of [['planning','manager','项目经理'], ['source','frontend_web','Web前端'],
+    ['source','backend','后端开发'], ['test','tester','测试工程师'], ['evidence','reviewer','审查员'],
+    ['environment','operator','运维人员'], ['manual','manual','人工处理']]) {
+    const routing = { ...route, kind, role, task_id:'T42', automatic:kind === 'source' }
+    const item = planAcceptance({result:{routing}}).routing
+    assert.equal(item.role,name); assert.equal(item.task,'T42'); assert.equal(item.cases,'AC01')
+    assert.equal(item.mode,routing.automatic ? '可自动处理' : '需人工介入')
+  }
+  assert.equal(planAcceptance({result:{routing:{...route,kind:'manual',role:'manual',reason:'验收已通过，无需修复。'}}}),null)
+  const unsafe = ['请检查 /private/PRIVATE_FIXTURE', '请检查 C:\\PRIVATE_FIXTURE', '请检查 token=PRIVATE_FIXTURE',
+    '请检查 <img src=PRIVATE_FIXTURE>', '跳转 https://PRIVATE_FIXTURE', '请检查 \u202ePRIVATE_FIXTURE',
+    '请检查 Bearer PRIVATE_FIXTURE', '请检查 '+ 'PRIVATE_FIXTURE'.repeat(1024), {raw:'PRIVATE_FIXTURE'}]
+  for (const value of unsafe) {
+    const bad = { ...blocked, issues:[{code:value,message:value,requirements:[value],tasks:[value],cases:[value]},null] }
+    const input = { plan:{acceptance:{review:bad},acceptance_plan:{cases:[null,
+      {id:value,name:value,expected:value,test_file:value,test_method:value,requirements:[value]}]}},
+      result:{routing:{...route,task_id:value,case_ids:[value],reason:value}} }
+    assert.doesNotMatch(JSON.stringify(planAcceptance(input)), /PRIVATE_FIXTURE/)
+    assert.doesNotMatch(detailJson(input.plan,'plan') + detailJson(input.result,'result'), /PRIVATE_FIXTURE/)
+  }
+  const unknown = planAcceptance({result:{routing:{...route,kind:'__proto__',role:'toString',reason:'隐藏 PRIVATE_FIXTURE'}}})
+  assert.equal(unknown.routing.role,'处理人待确认'); assert.doesNotMatch(JSON.stringify(unknown),/PRIVATE_FIXTURE/)
+  const many = planAcceptance({result:{review:{...blocked,issues:Array(100).fill(issue)}},plan:{acceptance_plan:{
+    cases:Array(300).fill({...example,expected:'长'.repeat(800),name:'名'.repeat(400),requirements:Array(100).fill('R01')})}}})
+  assert.deepEqual([many.review.issues.length,many.review.omitted,many.cases.length,many.omitted],[24,76,256,44])
+  assert.equal(many.cases[0].name.length,101); assert.equal(many.cases[0].expected.length,321)
+  assert.equal(many.cases[0].requirements.split('、').length,24)
+
+  const initial = [posts.length,confirmations.length,prompts.length]
+  vm.jobs.value = [summary]; vm.detail.value = null
+  for (const plan of [stopped, {...summary,result:{review:blocked}}, {...summary,plan:{acceptance:{review:{}}}}]) {
+    await vm.action(plan,'approve') // neither bypassing the button nor passing a partial row may approve
+    assert.match(warnings.at(-1),/不能审批/)
+  }
+  for (currentJob of [stopped, {...summary,plan:{},result:{review:blocked}}, failed, {...summary,plan:null}]) {
+    await vm.action(summary,'approve') // fetched review includes the result-only failure case
+  }
+  vm.detail.value = stopped; currentJob = ready
+  assert(vm.approvalBlocked(summary)); await vm.action(ready,'approve')
+  vm.detail.value = null; vm.jobs.value = [stopped]; await vm.action(ready,'approve')
+  assert.deepEqual([posts.length,confirmations.length,prompts.length],initial)
+  for (const update of [() => { vm.jobs.value = [stopped] }, () => { vm.detail.value = stopped },
+    () => { vm.jobs.value = [{...summary,updated_at:'new'}] }, () => { vm.detail.value = failed }]) {
+    vm.jobs.value = [summary]; vm.detail.value = ready
+    const confirms = confirmations.length
+    const pending = vm.action(ready,'approve')
+    assert.equal(confirmations.length,confirms + 1)
+    update(); await pending
+    assert.equal(posts.length,initial[0], 'a poll changed the review during confirmation')
+  }
+  vm.jobs.value = [summary]; vm.detail.value = {...stopped,id:'unrelated'}
+  assert(!vm.approvalBlocked(summary)); await vm.action(summary,'approve')
+  assert.match(confirmations.at(-1),/不会自动开工/)
+  assert.equal(vm.jobs.value[0].status,'awaiting_start')
+  currentJob = failed; vm.jobs.value = [failed]; vm.detail.value = failed
+  assert.equal(vm.acceptance.value.review.attempts,2); assert.equal(vm.acceptance.value.routing.role,'项目经理')
+  assert.match(vm.failure.value.message,/手动重试/); assert.equal(vm.failure.value.title,'验收规划不完整')
+  await vm.action(failed,'retry'); assert.match(confirmations.at(-1),/确认重试/)
+  assert.equal(vm.jobs.value[0].status,'queued'); assert.equal(vm.acceptance.value,null)
+  assert.equal(prompts.length,initial[2]); assert.deepEqual(posts.slice(initial[0]),['approve','retry'].map(op=>`/api/jobs/${job.id}/${op}`))
+}
 async function test() {
   const vm = compiled.default.setup({}, { expose() {}, emit: (...args) => emitted.push(args) })
   checkFailures(vm)
@@ -199,11 +319,15 @@ async function test() {
   const summary = { ...job, status: 'awaiting_approval' }
   for (const enabled of [false, 'true', undefined]) {
     currentJob = { ...summary, plan: { design_review: { enabled } } }
+    vm.jobs.value = [summary]; vm.detail.value = currentJob
+    const before = posts.length
     await vm.action(currentJob, 'approve')
+    assert.deepEqual(posts.slice(before), [`/api/jobs/${job.id}/approve`])
     assert.match(confirmations.at(-1), /确认此规划.*待启动开发.*不会自动开工/)
     assert.equal(vm.detail.value.status, 'awaiting_start')
   }
   currentJob = { ...summary, plan: { design_review: { enabled: true } } }
+  vm.jobs.value = [summary]; vm.detail.value = currentJob
   await vm.action(summary, 'approve') // The list entry may not include its plan.
   assert.match(confirmations.at(-1), /确认.*生成.*原型.*设计中心.*确认设计.*授权启动/)
   assert.equal(posts.at(-1), `/api/jobs/${job.id}/approve`)
@@ -267,9 +391,11 @@ async function test() {
   await vm.action({...job,status:'failed'},'retry')
   assert.equal(failures.length,1); assert.doesNotMatch(failures[0],/do-not-display|private/)
   failures.length=0
+  rejected = false
+  await checkPlanning(vm)
   cleanup()
   assert(streams.every(stream => stream.closed))
   assert.deepEqual(failures, [])
-  console.log('Vue setup: safe integrity/plan failures, credential-free review and controls, start credential scope, stale binding, wrong key and duplicate click OK')
+  console.log('Vue setup: safe failures, bounded plan review, routing, approval gates and retry, credential-free controls, start credential scope, stale binding, wrong key and duplicate click OK')
 }
 test().catch(error => { console.error(error); process.exitCode = 1 })

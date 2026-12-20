@@ -55,6 +55,17 @@ _SIDECARS = ('.db-wal', '.db-shm', '.db-journal', '.sqlite-wal', '.sqlite-shm',
              '.sqlite3-wal', '.sqlite3-shm')
 
 
+SCOPES = {
+    "designer": "design/",
+    "frontend_app": "frontend/app/",
+    "frontend_web": "frontend/web/",
+    "frontend_h5": "frontend/h5/",
+    "frontend_admin": "frontend/admin/",
+    "backend": "backend/",
+    "tester": "tests/"
+}
+
+
 def is_env_template(name):
     return isinstance(name, str) and name.rsplit('/', 1)[-1] == _TEMPLATE
 

@@ -1,4 +1,4 @@
-// Mount only the Development SFC, with local Vue/Element Plus runtime assets.
+// Mount Development and its read-only panel with local Vue/Element Plus runtime assets.
 // No Vite build, TCP listener, real jobs, API credentials or network fallback.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -18,13 +18,18 @@ function moduleSource(source) {
   return `(() => { const exports = {}; ${code}\nreturn exports })()`
 }
 
-async function assets() {
-  const filename = 'src/views/Development.vue', id = 'data-v-development'
+async function compileView(filename, id) {
   const {descriptor, errors} = parse(await read(filename), { filename })
   assert.deepEqual(errors, [])
   const component = compileScript(descriptor, {id, inlineTemplate:true})
   const style = compileStyle({source:descriptor.styles[0].content, scoped:true, filename, id})
   assert.deepEqual(style.errors, [])
+  return { module: moduleSource(component.content), css: style.code, id }
+}
+
+async function assets() {
+  const view = await compileView('src/views/Development.vue', 'data-v-development')
+  const panel = await compileView('src/components/PlanAcceptance.vue', 'data-v-plan-acceptance')
   const appStyle = parse(await read('src/App.vue')).descriptor.styles[0].content
   const init = `(() => {
     const active = Vue.ref('')
@@ -36,9 +41,13 @@ async function assets() {
     }
     const require = name => { if (!Object.hasOwn(imports,name)) throw Error('unexpected module'); return imports[name] }
     imports['../services/api'] = ${moduleSource(await read('src/services/api.ts'))}
-    imports['../utils/jobFailure'] = ${moduleSource(await read('src/utils/jobFailure.ts'))}
-    const component = ${moduleSource(component.content)}.default
-    component.__scopeId = '${id}'
+    imports['../utils/jobFailure'] = imports['./jobFailure'] = ${moduleSource(await read('src/utils/jobFailure.ts'))}
+    imports['./workflow'] = ${moduleSource(await read('src/utils/workflow.ts'))}
+    imports['../utils/planAcceptance'] = ${moduleSource(await read('src/utils/planAcceptance.ts'))}
+    imports['../components/PlanAcceptance.vue'] = ${panel.module}
+    imports['../components/PlanAcceptance.vue'].default.__scopeId = '${panel.id}'
+    const component = ${view.module}.default
+    component.__scopeId = '${view.id}'
     Vue.createApp(component).use(ElementPlus).mount('#app')
     window.selectFixture = id => {active.value = id}
   })()`
@@ -49,7 +58,7 @@ async function assets() {
     ['/vue.js',{contentType:'application/javascript',body:await read('node_modules/vue/dist/vue.runtime.global.prod.js')}],
     ['/element.js',{contentType:'application/javascript',body:await read('node_modules/element-plus/dist/index.full.min.js')}],
     ['/theme.css',{contentType:'text/css',body:[await read('node_modules/element-plus/dist/index.css'),
-      await read('node_modules/element-plus/theme-chalk/dark/css-vars.css'),appStyle,style.code].join('\n')}],
+      await read('node_modules/element-plus/theme-chalk/dark/css-vars.css'),appStyle,view.css,panel.css].join('\n')}],
     ['/view.js',{contentType:'application/javascript',body:init}]
   ])
 }
@@ -85,7 +94,7 @@ const details = [
   {plan:null,result:null,error:conflictError,requirement:longText}
 ]
 
-test('Development details: bounded failure before workflow, requirement and plan; no implicit actions', {timeout:40000}, async t => {
+async function mount(t, jobs, details, workflowFor) {
   const files = await assets(), errors = [], writes = []
   const browser = await chromium.launch({ headless:true, chromiumSandbox:true, timeout:15000 })
   t.after(() => browser.close())
@@ -116,9 +125,7 @@ test('Development details: bounded failure before workflow, requirement and plan
         return route.fulfill(response)
       }
       if (path === `/api/jobs/${job.id}/workflow`) {
-        const workflow = [0,3].includes(index) ? {thread:'fixture',total:1,completed:0,status:'generation_failed',
-          nodes:[{id:'T005',role:'backend',status:'failed',issue:{message:`/private/${hidden}`,line:3}}],events:[],checkpoints:[]} : null
-        return route.fulfill({json:{workflow}})
+        return route.fulfill({json:{workflow:workflowFor(index)}})
       }
     }
     errors.push('unexpected route'); return route.abort()
@@ -127,8 +134,15 @@ test('Development details: bounded failure before workflow, requirement and plan
   page.on('pageerror', e => errors.push(e.name))
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text().slice(0,120)) })
   await page.goto(origin)
-  const row = i => page.locator('.el-table__row').filter({hasText:title[i]})
+  const row = i => page.locator('.el-table__row').filter({hasText:jobs[i].title})
   const open = i => button(row(i),'详情').click()
+  return {page,context,errors,writes,row,open,held,release,returned,holdFirst:()=>{delay=true}}
+}
+
+test('Development details: bounded failure before workflow, requirement and plan; no implicit actions', {timeout:40000}, async t => {
+  const {page,context,errors,writes,row,open,held,release,returned,holdFirst} = await mount(t,jobs,details,
+    index => [0,3].includes(index) ? {thread:'fixture',total:1,completed:0,status:'generation_failed',
+      nodes:[{id:'T005',role:'backend',status:'failed',issue:{message:`/private/${hidden}`,line:3}}],events:[],checkpoints:[]} : null)
   const detail = page.locator('.job-detail'), failure = page.getByTestId('job-failure')
   const reason = page.getByTestId('failure-reason'), item = page.getByTestId('integrity-issue')
   const noRaw = async () => {
@@ -172,7 +186,7 @@ test('Development details: bounded failure before workflow, requirement and plan
   assert.match(await reason.innerText(), /原生应用、微信小程序、Flutter 设备集成测试.*Web 编译不能替代/)
   assert.doesNotMatch(await reason.innerText(), /inject|Rust|交付路径|\.env/)
   assert.equal(await item.count(),0)
-  delay = true; await open(0); await held.promise; await open(4)
+  holdFirst(); await open(0); await held.promise; await open(4)
   await button(detail,'启动开发').waitFor(); release.resolve(); await returned.promise
   await button(detail,'启动开发').click(); await dialog.locator('input[type=password]').waitFor()
   await button(dialog,'取消').click(); await dialog.waitFor({state:'hidden'})
@@ -181,4 +195,111 @@ test('Development details: bounded failure before workflow, requirement and plan
   await page.evaluate(() => window.selectFixture('another-fixture')); await detail.waitFor({state:'hidden'})
   assert.equal(await failure.count(),0); assert.deepEqual(writes,[])
   await context.close(); assert.deepEqual(errors,[])
+})
+
+test('Development planning: review is not execution, blocked approval, routing, manual retry and legacy jobs', {timeout:40000}, async t => {
+  // As in the queue API, an awaiting_approval row has no plan or result.
+  const queue = ['合成可审结构','合成缺项方案','合成补漏失败','合成源码定位','合成旧版方案'].map((title,i) => ({
+    ...jobs[i], title, status:[2,3].includes(i) ? 'failed' : 'awaiting_approval'
+  }))
+  const ready = {version:1,status:'ready',attempts:1,requirements:3,mapped:3,cases:2,service:true,browsers:1,issues:[]}
+  const blocked = {...ready,status:'blocked',attempts:2,mapped:1,service:false,browsers:0,issues:[
+    {code:'test_order',message:'主测试任务未依赖全部被测开发任务。',requirements:['R02','R03'],tasks:['T07'],cases:['AC02']},
+    {code:'journey',message:'浏览器实时接口仅限 /api/。',cases:['AC01']},
+    {code:hidden,message:`请检查 /private/${hidden}`,requirements:[`../${hidden}`],tasks:[`<i>${hidden}</i>`]}
+  ]}
+  const cases = [
+    {id:'AC01',name:'添加合成条目',requirements:['R01-R03'],test_file:'tests/test_entry.py',test_method:'test_add_entry',
+      action:'点击新增',development_tasks:['T01','T02'],test_tasks:['T03'],expected:'条目数变为 1',internal:hidden},
+    {id:'AC02',name:`<img src=x onerror=${hidden}>`,requirements:['R02',null],test_file:`/private/${hidden}`,
+      test_method:`../${hidden}`,expected:'结果'.repeat(500) + hidden}
+  ]
+  const routing = {kind:'planning',role:'manager',task_id:null,case_ids:['AC02'],automatic:false,
+    reason:'请项目经理修正验收规划，未生成可审批的开发方案。'}
+  const payloads = [
+    {plan:{acceptance_policy:'source-v1',acceptance:{review:{...ready,internal:hidden,
+      sources:[{id:'R01',line:1,part:1},{id:'R02',line:2,part:1},{id:'R03',line:2,part:2}]}},acceptance_plan:{case_count:2,cases},tasks:[]},
+      result:{review:blocked,status:'draft'},requirement:longText},
+    {plan:{...review,acceptance:{review:blocked}},requirement:longText},
+    {plan:null,error:`/private/${hidden}`,result:{status:'planning_incomplete',review:blocked,routing},requirement:longText},
+    {plan:{acceptance:{review:ready}},result:{status:'quality_failed',routing:{kind:'source',role:'frontend_web',
+      task_id:'T09',case_ids:['AC01','AC02'],automatic:true,reason:'已按诊断路径和审批交付归属定位原开发任务。'}},requirement:'合成任务'},
+    {plan:review,requirement:'合成历史记录'}
+  ]
+  const {page,context,errors,writes,row,open} = await mount(t,queue,payloads,i => i === 0 ?
+    {thread:'fixture',total:1,completed:0,nodes:[],events:[],checkpoints:[]} : null)
+  const detail = page.locator('.job-detail'), panel = page.getByTestId('plan-acceptance')
+  const status = page.getByTestId('plan-review'), route = page.getByTestId('failure-routing')
+  const approve = index => button(row(index),'确认规划')
+  const dialog = page.locator('.el-message-box:visible')
+  const cancel = async pattern => {
+    await dialog.waitFor(); assert.match(await dialog.innerText(),pattern)
+    assert.equal(await dialog.locator('input[type=password],input:visible,textarea:visible').count(),0)
+    await button(dialog,'取消').click(); await dialog.waitFor({state:'hidden'})
+    assert.deepEqual(writes,[])
+  }
+  const noRaw = async () => {
+    assert.doesNotMatch(await detail.innerHTML(), /RAW_FIXTURE|private|onerror=|<script|test_order/)
+    assert.doesNotMatch((await detail.locator('pre').allTextContents()).join(''), /"(issues|routing|review|cases)"\s*:/)
+    assert.equal(await panel.locator('button,input,a,img,iframe').count(),0)
+    assert.deepEqual(writes,[])
+  }
+  const fits = async () => {
+    for (const width of [1360,390]) {
+      await page.setViewportSize({width,height:844})
+      assert(await panel.evaluate(el => el.getBoundingClientRect().right <= innerWidth + 1 &&
+        [el,...el.querySelectorAll('section,.scroll,article,dd')].every(item => item.scrollWidth <= item.clientWidth + 1)))
+    }
+    await page.setViewportSize({width:1360,height:900})
+  }
+  await open(0); await status.filter({hasText:'结构可审核'}).waitFor(); await detail.locator('.workflow-panel').waitFor()
+  assert.equal(await status.getAttribute('data-state'),'ready')
+  assert.match(await status.innerText(),/仅检查结构.*未执行验收用例.*不代表验收通过/)
+  assert.deepEqual(await status.locator('dd').allTextContents(),['3 / 3','2','已规划','1'])
+  assert.equal(await page.getByTestId('review-issue').count(),0)
+  assert(await panel.evaluate(el => [...document.querySelectorAll('.job-detail pre,.workflow-panel')]
+    .every(other => el.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING)))
+  const refs = page.getByTestId('source-references')
+  await refs.locator('summary').click()
+  assert.match(await refs.innerText(), /R03 · 第 2 行第 2 段/)
+  const examples = page.getByTestId('planned-case')
+  assert.equal(await examples.first().isVisible(),false)
+  await page.getByTestId('planned-cases').locator('summary').click(); await examples.first().waitFor()
+  assert.equal(await examples.count(),2)
+  assert.match(await examples.first().innerText(), /AC01[\s\S]*添加合成条目/)
+  assert.deepEqual(await examples.first().locator('dd').allTextContents(),['R01-R03','点击新增','T01、T02','T03','tests/test_entry.py','test_add_entry','条目数变为 1'])
+  assert.equal((await examples.nth(1).locator('dd').last().innerText()).length,321)
+  assert.doesNotMatch((await detail.locator('pre').allTextContents()).join(''),/AC01|test_add_entry|条目数/)
+  await noRaw(); await fits()
+  await approve(0).click(); await cancel(/确认此规划.*待启动开发.*不会自动开工/)
+
+  // No prior detail selected for this row. The extra GET must stop the action before confirmation.
+  await approve(1).click(); await page.getByText(/规划验收尚未就绪，不能审批/).waitFor()
+  assert.equal(await dialog.count(),0); assert.equal(await status.getAttribute('data-state'),'ready')
+  await open(1); await status.filter({hasText:'不可审批'}).waitFor()
+  assert.equal(await status.getAttribute('data-state'),'blocked'); assert(await approve(1).isDisabled())
+  assert(await approve(0).isEnabled()); assert(await button(row(1),'取消').isEnabled())
+  assert.equal(await detail.locator('.design-review').count(),0); assert.equal(await examples.count(),0)
+  assert.deepEqual(await status.locator('dd').allTextContents(),['1 / 3','2','未规划','0'])
+  const problems = page.getByTestId('review-issue'); assert.equal(await problems.count(),3)
+  assert.match(await problems.first().innerText(),/主测试任务未依赖[\s\S]*需求 R02、R03[\s\S]*任务 T07[\s\S]*用例 AC02/)
+  assert.match(await problems.nth(1).innerText(),/仅限 \/api\//); assert.match(await problems.last().innerText(),/问题说明不可用/)
+  await noRaw(); await fits()
+
+  await open(2); await page.getByTestId('job-failure').filter({hasText:'验收规划不完整'}).waitFor()
+  assert.match(await page.getByTestId('failure-reason').innerText(),/未生成可审批.*手动重试/)
+  assert.equal(await status.getAttribute('data-state'),'blocked'); assert.match(await status.innerText(),/第 2 次审查/)
+  assert.match(await route.innerText(),/规划方案[\s\S]*需人工介入[\s\S]*项目经理[\s\S]*修正验收规划[\s\S]*用例 AC02/)
+  assert.equal(await approve(2).count(),0); assert.equal(await button(row(2),'启动开发').count(),0)
+  await noRaw(); await fits()
+  await button(row(2),'重试').click(); await cancel(/规划或原型设计失败.*确认重试/)
+
+  await open(3); await route.filter({hasText:'Web前端'}).waitFor()
+  assert.match(await route.innerText(),/实现代码[\s\S]*可自动处理[\s\S]*归属定位原开发任务[\s\S]*任务 T09[\s\S]*用例 AC01、AC02/)
+  assert.match(await page.getByTestId('failure-reason').innerText(),/质量验收未通过/)
+  assert.equal(await status.getAttribute('data-state'),'ready'); await noRaw()
+  await open(4); await detail.getByText('视觉方案确认流程').waitFor()
+  assert.equal(await panel.count(),0); assert.equal(await page.getByTestId('job-failure').count(),0)
+  assert(await approve(4).isEnabled()); await approve(4).click(); await cancel(/生成原型.*设计中心.*确认设计.*授权启动/)
+  await context.close(); assert.deepEqual(errors,[]); assert.deepEqual(writes,[])
 })

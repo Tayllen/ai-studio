@@ -52,10 +52,15 @@ class ContextManager:
                             '在满足需求与安全规范的前提下按此版本实现、记录或测试布局、视觉和交互，'
                             '不要另行设计；正式功能应使用真实的业务逻辑而非原型演示数据。\n' + encode(design))
 
+        omitted = {'tasks'}
+        if 'acceptance_policy' in plan:
+            from core.v4.acceptance_planning import task_contract
+            sections.append(task_contract(plan, task))
+            omitted.update({'acceptance', 'verification_suite', 'service_plan', 'acceptance_plan'})
         project_config = {
             key: value
             for key, value in plan.items()
-            if key != "tasks"
+            if key not in omitted
         }
 
         sections.append(
