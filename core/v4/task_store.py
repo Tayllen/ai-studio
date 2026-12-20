@@ -130,7 +130,7 @@ class TaskStore(V3TaskStore):
 
             return cursor.rowcount == 1
 
-    def mark_blocked_tasks(self):
+    def mark_blocked_tasks(self, *, deferred=()):
 
         blocked = []
 
@@ -147,7 +147,7 @@ class TaskStore(V3TaskStore):
 
             for task in tasks:
 
-                if task["status"] != "pending":
+                if task["status"] != "pending" or task["id"] in deferred:
 
                     continue
 
@@ -183,10 +183,11 @@ class TaskStore(V3TaskStore):
 
         return blocked
 
-    def retry_failed_tasks(self):
+    def retry_failed_tasks(self, *, deferred=()):
 
         with self.session() as conn:
 
+            excluded = ' AND id NOT IN (' + ','.join('?' for _ in deferred) + ')' if deferred else ''
             cursor = conn.execute(
                 """
                 UPDATE tasks
@@ -198,9 +199,9 @@ class TaskStore(V3TaskStore):
                     'failed',
                     'blocked'
                 )
-                """,
+                """ + excluded,
                 (
-                    datetime.now().isoformat(),
+                    datetime.now().isoformat(), *deferred,
                 ),
             )
 

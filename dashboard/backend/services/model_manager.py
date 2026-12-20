@@ -49,6 +49,7 @@ ACTIVE_STATES = {
     "pause_requested",
     "cancel_requested",
     "paused",
+    "stage_waiting",
     "verifying",
     "building",
     "testing",

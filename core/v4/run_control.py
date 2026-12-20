@@ -87,7 +87,7 @@ class RunJournal:
             ''')
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM workflow_runs ORDER BY rowid DESC LIMIT 1').fetchone()
-            self.reopening = bool(row and row['status'] in ('running', 'paused', 'interrupted'))
+            self.reopening = bool(row and row['status'] in ('running', 'paused', 'interrupted', 'stage_waiting'))
             if self.reopening:
                 if row['binding'] != binding or row['owner'] != owner:
                     raise RuntimeError('未结束的检查点与方案、需求、复核参数或执行入口不一致，拒绝恢复')
@@ -153,7 +153,7 @@ def request_cli(root, action):
                              (action, now_ms(), action)).rowcount
         if not changed and action == 'cancel':
             changed = db.execute('''UPDATE workflow_runs SET status='cancelled', updated_ms=?
-                WHERE rowid=(SELECT max(rowid) FROM workflow_runs) AND owner='cli' AND status='paused' ''',
+                WHERE rowid=(SELECT max(rowid) FROM workflow_runs) AND owner='cli' AND status IN ('paused', 'stage_waiting') ''',
                                  (now_ms(),)).rowcount
         return changed == 1
 

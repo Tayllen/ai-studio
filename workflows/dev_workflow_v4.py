@@ -11,6 +11,7 @@ from langgraph.types import Command, interrupt
 from core.v3.generation import GenerationError, RETRYABLE, public_issue
 from core.v3.task_executor import TaskExecutor
 from core.v4.config import MAX_WORKERS
+from core.v4 import stages
 from core.v4.acceptance import preflight
 from core.v4.design_review import APPROVED_FILE, load_approved
 from core.v4.integrity import check_outputs
@@ -41,12 +42,12 @@ def _checked_tasks(store, plan):
     return tasks
 
 
-def _dispatch(store, plan, requirement, router, limit, journal, retry_hints):
+def _dispatch(store, plan, requirement, router, limit, journal, retry_hints, scope=None):
     """Use LangGraph task futures, not an independent executor or a barrier per DAG level."""
     rows = store.get_tasks()
     done = {t['id'] for t in rows if t['status'] == 'completed'}
     by_id = {t['id']: t for t in rows}
-    pending = {key: t for key, t in by_id.items() if t['status'] == 'pending'}
+    pending = {key: t for key, t in by_id.items() if t['status'] == 'pending' and (scope is None or key in scope)}
     inflight, ready_at = {}, {}
     request = None
 
@@ -122,7 +123,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
     if conflict:
         return conflict
 
-    journal = saver = None
+    journal = saver = split = None
+    deferred = set()
     retry_hints = {}
     if deliver:
         from core.v4.assurance import PLAN, planned, read_plan
@@ -134,7 +136,13 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                 raise ValueError('扩展验收与已批准规划不符')
         readiness = preflight(plan, requirement=requirement)
         can_reuse = not (new_release or accept_existing) and all(t['status'] == 'completed' for t in tasks)
-        if readiness['blockers'] and not can_reuse:
+        if planned(plan) and not (accept_existing or new_release or can_reuse):
+            split = stages.schedule(plan, readiness)
+            if split:
+                from core.v4.requirement_gate import approved_text
+                approved_text(root, current, expected=requirement)
+                deferred = {k for group in split['groups'] for k in group['waiting']}
+        if readiness['blockers'] and not can_reuse and not deferred:
             route = repair_routing.preflight(readiness)
             return {'success': False, 'status': ('verification_incomplete' if route['kind'] == 'planning'
                                                  else 'environment_unavailable'),
@@ -151,28 +159,73 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                     issue = public_issue(task['error'])
                     if issue['code'] in RETRYABLE:
                         retry_hints[task['id']] = GenerationError(issue['code'], issue['line'], issue['column'])
-            store.retry_failed_tasks()
+            store.retry_failed_tasks(deferred=deferred)
     if router is None:
         router = LimitedModelRouter()
     report = {}
 
     def dispatch(state: ProjectState):
         action = journal.signal('developing') if journal else None
-        if not action:
-            if stage_callback:
-                stage_callback('developing')
-            action = _dispatch(store, plan, requirement, router, max_workers, journal, retry_hints)
-        return {'route': action}
+        if action:
+            return {'route': action}
+        if stage_callback:
+            stage_callback('developing')
+        if not split:
+            return {'route': _dispatch(store, plan, requirement, router, max_workers, journal, retry_hints)}
+        for group in split['groups']:
+            if group['id'] != 'base' and not group['waiting']:
+                deferred.update(stages.restrict(plan, split))
+            scope = set(group['tasks']) - deferred
+            if not scope or all(t['status'] == 'completed' for t in store.get_tasks() if t['id'] in scope):
+                continue
+            journal.event('stage:' + group['id'], 'developing')
+            action = _dispatch(store, plan, requirement, router, max_workers, journal, retry_hints, scope)
+            if action != 'summarize':
+                return {'route': action}
+            if any(t['status'] != 'completed' for t in store.get_tasks() if t['id'] in scope):
+                break
+            journal.event('stage:' + group['id'], 'generated')
+        return {'route': 'summarize'}
 
     def summarize(state: ProjectState):
         nonlocal report
-        store.mark_blocked_tasks()
+        store.mark_blocked_tasks(deferred=deferred)
         current = _checked_tasks(store, plan)
         complete = [t for t in current if t['status'] == 'completed']
         conflict = check_outputs(store, complete, approved=reviewed)
+        if deferred and not conflict and all(t['status'] == 'completed' or (
+                t['id'] in deferred and t['status'] == 'pending') for t in current):
+            return {'route': 'stage_check'}
         success = not conflict and len(complete) == len(tasks)
         report = conflict or {'success': success, 'status': 'generated' if success else 'generation_failed'}
         return {'route': 'verify' if deliver and success else END}
+
+    def stage_check(state: ProjectState):
+        nonlocal report
+        from core.v4.stage_checks import check_base
+        try:
+            with observe(journal):
+                boundary('verifying', 'stage:local')
+                if stage_callback:
+                    stage_callback('verifying')
+                current = _checked_tasks(store, plan)
+                verified = {}
+                conflict = check_outputs(store, current, verified=verified)
+                if conflict:
+                    report = conflict
+                    return {'route': END}
+                check = check_base(store, journal, split, plan, requirement, verified)
+                boundary()
+                current = _checked_tasks(store, plan)
+                conflict = check_outputs(store, current)
+                outcome = check['status']
+                status = {'failed': 'quality_failed', 'environment_unavailable': 'environment_unavailable'}.get(
+                    outcome, 'stage_waiting')
+                report = conflict or dict(status=status, success=False, stages=stages.summary(split, current, check),
+                                          routing=repair_routing.handoff('test' if outcome == 'failed' else 'environment'))
+        except StopWorkflow as stop:
+            return {'route': stop.action}
+        return {'route': END}
 
     def verify(state: ProjectState):
         nonlocal report
@@ -222,11 +275,12 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
         return {'route': END}
 
     graph = StateGraph(ProjectState)
-    for name, fn in [('dispatch', dispatch), ('summarize', summarize), ('verify', verify),
+    for name, fn in [('dispatch', dispatch), ('summarize', summarize), ('stage_check', stage_check), ('verify', verify),
                      ('pause', hold), ('cancel', cancel)]:
         graph.add_node(name, fn)
     graph.add_edge(START, 'dispatch')
-    for node, routes in [('dispatch', ['summarize', 'pause', 'cancel']), ('summarize', ['verify', END]),
+    for node, routes in [('dispatch', ['summarize', 'pause', 'cancel']), ('summarize', ['verify', 'stage_check', END]),
+                         ('stage_check', ['pause', 'cancel', END]),
                          ('verify', ['dispatch', 'pause', 'cancel', END])]:
         graph.add_conditional_edges(node, lambda s: s['route'], routes)
     graph.add_edge('pause', 'dispatch')
@@ -260,6 +314,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
         status = journal.finish(report['status'])
         if status == 'cancelled':
             report = {'success': False, 'status': status}
+        if split and 'stages' not in report and status not in ('cancelled', 'paused'):
+            report['stages'] = stages.summary(split, store.get_tasks())
         report = {**report, 'thread_id': journal.thread}
     return report
 

@@ -30,6 +30,7 @@ async function compileView(filename, id) {
 async function assets() {
   const view = await compileView('src/views/Development.vue', 'data-v-development')
   const panel = await compileView('src/components/PlanAcceptance.vue', 'data-v-plan-acceptance')
+  const stages = await compileView('src/components/ExecutionStages.vue', 'data-v-execution-stages')
   const appStyle = parse(await read('src/App.vue')).descriptor.styles[0].content
   const init = `(() => {
     const active = Vue.ref('')
@@ -46,6 +47,9 @@ async function assets() {
     imports['../utils/planAcceptance'] = ${moduleSource(await read('src/utils/planAcceptance.ts'))}
     imports['../components/PlanAcceptance.vue'] = ${panel.module}
     imports['../components/PlanAcceptance.vue'].default.__scopeId = '${panel.id}'
+    imports['../utils/executionStages'] = ${moduleSource(await read('src/utils/executionStages.ts'))}
+    imports['../components/ExecutionStages.vue'] = ${stages.module}
+    imports['../components/ExecutionStages.vue'].default.__scopeId = '${stages.id}'
     const component = ${view.module}.default
     component.__scopeId = '${view.id}'
     Vue.createApp(component).use(ElementPlus).mount('#app')
@@ -58,7 +62,7 @@ async function assets() {
     ['/vue.js',{contentType:'application/javascript',body:await read('node_modules/vue/dist/vue.runtime.global.prod.js')}],
     ['/element.js',{contentType:'application/javascript',body:await read('node_modules/element-plus/dist/index.full.min.js')}],
     ['/theme.css',{contentType:'text/css',body:[await read('node_modules/element-plus/dist/index.css'),
-      await read('node_modules/element-plus/theme-chalk/dark/css-vars.css'),appStyle,view.css,panel.css].join('\n')}],
+      await read('node_modules/element-plus/theme-chalk/dark/css-vars.css'),appStyle,view.css,panel.css,stages.css].join('\n')}],
     ['/view.js',{contentType:'application/javascript',body:init}]
   ])
 }
@@ -302,4 +306,85 @@ test('Development planning: review is not execution, blocked approval, routing, 
   assert.equal(await panel.count(),0); assert.equal(await page.getByTestId('job-failure').count(),0)
   assert(await approve(4).isEnabled()); await approve(4).click(); await cancel(/生成原型.*设计中心.*确认设计.*授权启动/)
   await context.close(); assert.deepEqual(errors,[]); assert.deepEqual(writes,[])
+})
+
+test('Staged development: estimates, real progress, environment wait and explicit resume only', {timeout:40000}, async t => {
+  const queue = ['阶段预估样例','阶段待环境样例','异常记录样例','非阶段样例'].map((title,i) => ({
+    ...jobs[i], title, status:['awaiting_approval','stage_waiting','completed','paused'][i]
+  }))
+  const preview = {groups:[{id:'app',tasks:['P01','P02'],done:['P01'],waiting:['P02']}],
+    blockers:['native'],check:{status:'passed',builds:99,tests:99}}
+  const actual = {groups:[
+    {id:'base',tasks:['T01','T02'],done:['T01','T02'],waiting:[]},
+    {id:'mini_program',tasks:['T03'],done:[],waiting:['T03']},
+    {id:'app',tasks:['T04'],done:[],waiting:['T04']},
+    {id:'integration',tasks:['T05','T'.repeat(128)],done:[],waiting:['T05']}
+  ],blockers:['mini_program','device'],check:{status:'passed',builds:2,tests:3}}
+  const payloads = [
+    {plan:{tasks:[]},stage_preview:preview},
+    {plan:{tasks:[]},stage_preview:preview,requirement:longText,result:{status:'stage_waiting',success:false,stages:actual}},
+    {plan:{},result:{status:'delivered',stages:{groups:[{id:'base',tasks:['T06'],done:['../'+hidden],waiting:[]},
+      {id:'app',tasks:[`<img onerror=${hidden}>`],done:[],waiting:[]}],blockers:[hidden],
+      check:{status:hidden,builds:-1,tests:'bad'}}}},
+    {plan:{tasks:[]},result:null}
+  ]
+  const {page,context,errors,writes,open,row} = await mount(t,queue,payloads,i => i !== 1 ? null : {
+    thread:'staged',total:6,completed:2,status:'stage_waiting',events:[],checkpoints:[],
+    nodes:[{id:'T04',role:'frontend_app',status:'running'}]
+  })
+  const panel = page.getByTestId('execution-stages'), detail = page.locator('.job-detail')
+  const check = page.getByTestId('stage-check'), dialog = page.locator('.el-message-box:visible')
+  const fits = async () => {
+    for (const width of [1360,390]) {
+      await page.setViewportSize({width,height:844})
+      assert(await panel.evaluate(el => el.getBoundingClientRect().right <= innerWidth + 1 &&
+        [el,...el.querySelectorAll('section,ul,li')].every(item => item.scrollWidth <= item.clientWidth + 1)))
+    }
+    await page.setViewportSize({width:1360,height:900})
+  }
+  await open(0); await panel.filter({hasText:'阶段预估'}).waitFor()
+  assert.equal(await panel.getAttribute('data-source'),'preview')
+  assert.match(await panel.innerText(),/不是执行结果[\s\S]*原生应用[\s\S]*预计待环境 1[\s\S]*P01/)
+  assert.doesNotMatch(await panel.innerText(),/已完成|验证：通过|99/); assert.equal(await check.count(),0)
+  await fits()
+  await open(1); await page.getByTestId('stage-waiting').waitFor(); await detail.locator('.workflow-panel').waitFor()
+  assert.equal(await panel.getAttribute('data-source'),'actual'); assert.match(await row(1).innerText(),/等待阶段环境/)
+  assert.match(await panel.innerText(),/已完成的任务已保留[\s\S]*不会自动重试[\s\S]*单独授权启动[\s\S]*不能替代全部验收/)
+  assert.match(await page.getByTestId('stage-blockers').innerText(),/微信小程序、设备集成测试/)
+  assert.deepEqual(await page.getByTestId('stage-group').locator('strong').allTextContents(),['基础开发','小程序','App 应用','集成联调'])
+  assert.match(await panel.locator('[data-group=base]').innerText(),/已完成 2[\s\S]*待环境 0[\s\S]*T01/)
+  assert.match(await panel.locator('[data-group=mini_program]').innerText(),/已完成 0[\s\S]*待环境 1[\s\S]*T03/)
+  assert.match(await check.innerText(),/基础阶段验证：通过[\s\S]*构建 2[\s\S]*测试 3/)
+  assert.doesNotMatch(await detail.innerText(),/P01|P02|原生应用|执行结果|运行中|stage_waiting|任务失败/)
+  assert.equal(await page.getByTestId('job-failure').count(),0)
+  for (const name of ['重试','暂停','确认规划','启动开发']) assert.equal(await button(row(1),name).count(),0)
+  assert.equal(await panel.locator('button,input,iframe,img').count(),0)
+  await fits(); assert.deepEqual(writes,[])
+  await button(row(1),'取消').click(); await dialog.waitFor(); await button(dialog,'取消').click()
+  await dialog.waitFor({state:'hidden'}); assert.deepEqual(writes,[])
+  await open(2); await panel.filter({hasText:'阶段信息不完整'}).waitFor()
+  assert.doesNotMatch(await detail.innerHTML(),/RAW_FIXTURE|onerror=|<img|"stages"\s*:|验证：通过/)
+  assert.match(await check.innerText(),/记录待核对[\s\S]*构建 —[\s\S]*测试 —/)
+  await open(3); await detail.getByText('非阶段样例',{exact:true}).waitFor(); assert.equal(await panel.count(),0)
+  await open(1); await page.getByTestId('stage-waiting').waitFor()
+  await button(row(1),'继续').click(); await dialog.waitFor()
+  assert.match(await dialog.innerText(),/待启动开发.*授权启动/)
+  assert.equal(await dialog.locator('input[type=password],input:visible,textarea:visible').count(),0)
+  assert.deepEqual(writes,[])
+  // Permit only the one user-confirmed synthetic resume; the existing guard
+  // still rejects starts, retries, credentials, and every other write.
+  const resume = `/api/jobs/${queue[1].id}/resume`
+  await context.route(origin + resume, async route => {
+    const req = route.request()
+    if (req.method() !== 'POST' || writes.length || req.postData() != null ||
+      Object.keys(await req.allHeaders()).some(k => /^(authorization|cookie|x-ai-studio-key)$/i.test(k))) {
+      errors.push('unexpected resume request'); return route.abort()
+    }
+    writes.push(resume); queue[1].status = 'awaiting_start'; payloads[1] = {plan:{},result:null}
+    return route.fulfill({json:{...queue[1],...payloads[1]}})
+  })
+  await button(dialog,'确认').click(); await dialog.waitFor({state:'hidden'})
+  await button(detail,'启动开发').waitFor(); assert.equal(await panel.count(),0)
+  assert.equal(await button(row(1),'继续').count(),0); assert.equal(await dialog.count(),0)
+  await context.close(); assert.deepEqual(errors,[]); assert.deepEqual(writes,[resume])
 })

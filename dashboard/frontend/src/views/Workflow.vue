@@ -83,7 +83,7 @@ const stages: Record<string, string> = {
   awaiting_start: '待启动开发', approved: '等待开发', completed: '已完成', failed: '失败', pause_requested: '正在暂停', cancel_requested: '正在取消',
   running: '运行中', developing: '开发中', verifying: '验收中', building: '构建中', testing: '测试中',
   repairing: '修复中', delivering: '交付中', delivered: '已交付', paused: '已暂停', cancelled: '已取消',
-  interrupted: '已中断', integrity_failed: '完整性检查失败', environment_unavailable: '环境未就绪',
+  interrupted: '已中断', integrity_failed: '完整性检查失败', environment_unavailable: '环境未就绪', stage_waiting: '等待阶段环境',
   generation_failed: '生成失败', verification_incomplete: '测试证据不足', quality_failed: '验收失败',
   pipeline_failed: '交付失败', pause: '等待暂停', cancel: '等待取消'
 }

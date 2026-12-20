@@ -119,6 +119,7 @@ class Worker:
                     result=result,
                     error=None if result["success"]
                     else {
+                        "stage_waiting": None,
                         "generation_failed": "代码生成失败，尚未进入构建和测试。请查看工作流中的节点错误。",
                         "quality_failed": ("自动修复未完成：" + result["provider_issue"]["message"]
                                            if result.get("provider_issue") else "开发或质量验收未通过"),

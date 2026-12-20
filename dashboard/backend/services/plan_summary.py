@@ -19,7 +19,7 @@ _SCOPES = {
 }
 _DESIGN = {'design_queued', 'designing', 'awaiting_design'}
 _DEVELOPMENT = {'awaiting_start', 'approved', 'developing', 'building', 'testing', 'repairing', 'verifying',
-                'delivering', 'paused', 'pause_requested', 'completed'}
+                'delivering', 'paused', 'stage_waiting', 'pause_requested', 'completed'}
 _SHARED = {'failed', 'interrupted', 'cancel_requested', 'cancelled'}
 
 

@@ -18,6 +18,7 @@ const notes: Record<string, string> = {
   cancel_requested: '已收到取消请求，等待当前操作安全结束。',
   pause_requested: '已收到暂停请求，等待当前操作安全结束。',
   paused: '任务已暂停，可在「开发任务」中继续。',
+  stage_waiting: '已保留完成的任务，项目尚未交付。环境就绪后，请在「开发任务」中点击「继续」，再单独授权启动。',
   cancelled: '任务已取消。',
   interrupted: '任务已中断，请在「开发任务」中查看详情。',
   failed: '请在「开发任务」中查看失败原因。',

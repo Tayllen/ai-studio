@@ -6,6 +6,8 @@ import { api } from '../services/api'
 import { jobFailure, publicFailure, taskId } from '../utils/jobFailure'
 import { blocksApproval, detailJson, planAcceptance } from '../utils/planAcceptance'
 import PlanAcceptance from '../components/PlanAcceptance.vue'
+import { executionStages } from '../utils/executionStages'
+import ExecutionStages from '../components/ExecutionStages.vue'
 import { rememberSubmitted, useMonitorProjects } from '../services/monitorProjects'
 
 const emit = defineEmits<{ 'open-design': [jobId: string] }>()
@@ -18,6 +20,7 @@ const detail = ref<any>(null)
 const detailPanel = ref<HTMLElement | null>(null)
 const failure = computed(() => jobFailure(detail.value))
 const acceptance = computed(() => planAcceptance(detail.value))
+const stages = computed(() => executionStages(detail.value))
 const submitting = ref(false)
 const starting = ref('')
 const dialog = ref(false)
@@ -38,6 +41,7 @@ const states: Record<string, string> = {
   developing: '正在开发',
   pause_requested: '正在暂停 · 等待安全边界',
   paused: '已暂停',
+  stage_waiting: '等待阶段环境',
   cancel_requested: '正在取消 · 等待安全边界',
   pending: '待执行', running: '运行中', blocked: '依赖阻塞',
   deferred: '已暂缓', started: '已开始', resuming: '恢复中', delivered: '已交付',
@@ -62,8 +66,9 @@ const states: Record<string, string> = {
 const designStages = ['design_queued', 'designing', 'awaiting_design']
 const designFlow = '确认规划后，设计师将生成原型。请在「设计中心」预览并确认设计，再返回「开发任务」授权启动。'
 const mayPause = ['approved', 'developing', 'verifying', 'building', 'testing', 'repairing']
-const mayCancel = [...mayPause, ...designStages, 'awaiting_start', 'queued', 'planning', 'awaiting_approval', 'paused', 'pause_requested']
-const settled = ['completed', 'cancelled', 'paused', 'interrupted', 'failed', 'awaiting_approval', 'awaiting_design', 'awaiting_start']
+const mayResume = ['paused', 'stage_waiting']
+const mayCancel = [...mayPause, ...mayResume, ...designStages, 'awaiting_start', 'queued', 'planning', 'awaiting_approval', 'pause_requested']
+const settled = [...mayResume, 'completed', 'cancelled', 'interrupted', 'failed', 'awaiting_approval', 'awaiting_design', 'awaiting_start']
 const workflow = ref<any>(null)
 const streamState = ref('')
 let stream: EventSource | undefined
@@ -137,6 +142,8 @@ async function monitor(job: any) {
     if (row) row.status = data.status
     streamState.value = '实时更新'
     if (settled.includes(data.status)) {
+      // A pre-boundary poll must not restore a running job and reopen SSE.
+      if (data.status === 'stage_waiting') ++queueRevision
       closeStream()
       streamState.value = '最近记录'
     }
@@ -357,6 +364,9 @@ const confirmations = {
 async function action(job: any, name: 'approve' | keyof typeof confirmations) {
   if (stopped || (name !== 'approve' && !Object.hasOwn(confirmations, name))) return
   if ((designStages.includes(job.status) || job.status === 'awaiting_start') && name !== 'cancel') return
+  const waiting = job.status === 'stage_waiting'
+  const updatedAt = job.updated_at
+  if (waiting && name !== 'resume' && name !== 'cancel') return
 
   const version = selectionVersion
   let candidate = job
@@ -396,6 +406,11 @@ async function action(job: any, name: 'approve' | keyof typeof confirmations) {
 
     if (stopped || version !== selectionVersion) return
     if (name === 'approve' && !checkApproval(candidate)) return
+    const latest = jobs.value.find(item => item.id === job.id)
+    if (waiting !== (latest?.status === 'stage_waiting') || (waiting && latest?.updated_at !== updatedAt)) {
+      ElMessage.warning('任务状态已更新，请重新查看任务详情')
+      return
+    }
     const updated = await post(`/api/jobs/${encodeURIComponent(job.id)}/${name}`)
     if (!updated || stopped || version !== selectionVersion || updated.id !== job.id) return
     applyUpdate(updated)
@@ -525,7 +540,7 @@ onUnmounted(() => {
 
             <el-button v-if="mayPause.includes(row.status)" link type="warning"
               @click.stop="action(row, 'pause')">暂停</el-button>
-            <el-button v-if="row.status === 'paused'" link type="success"
+            <el-button v-if="mayResume.includes(row.status)" link type="success"
               @click.stop="action(row, 'resume')">继续</el-button>
             <el-button
               v-if="mayCancel.includes(row.status)"
@@ -598,6 +613,7 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <ExecutionStages v-if="stages" :key="'stages-' + detail.id" :view="stages" />
       <PlanAcceptance v-if="acceptance" :key="'acceptance-' + detail.id" :view="acceptance" />
 
       <section v-if="workflow" class="workflow-panel">
@@ -608,7 +624,7 @@ onUnmounted(() => {
         <el-progress :percentage="Math.floor(100 * workflow.completed / Math.max(1,workflow.total))" />
         <p class="thread">Thread · {{ workflow.thread }}</p>
         <template v-if="!failure?.integrity">
-          <el-alert v-if="workflow.status === 'generation_failed' && !failure" type="error" :closable="false"
+          <el-alert v-if="workflow.status === 'generation_failed' && !failure && !stages?.waiting" type="error" :closable="false"
             title="代码生成失败，本轮尚未执行构建和测试。重试会重新校验已完成文件。" />
           <p v-for="(reason, i) in nodeIssues(workflow)" :key="i" class="red">{{ reason }}</p>
         </template>
@@ -618,7 +634,7 @@ onUnmounted(() => {
           <el-table-column label="任务状态" min-width="115">
             <template #default="{ row }">
               <el-tag :type="row.status === 'failed' ? 'danger' : row.status === 'completed' ? 'success' : 'info'">
-                {{ states[row.status] || row.status }}
+                {{ stages?.waiting && row.status === 'running' ? states.stage_waiting : states[row.status] || row.status }}
               </el-tag>
             </template>
           </el-table-column>
@@ -659,7 +675,7 @@ onUnmounted(() => {
         : '尚未生成开发方案' }}</pre>
 
       <!-- The bounded failure panel replaces the raw diagnostic payload. -->
-      <template v-if="!failure && detail.result && detail.result.status !== 'integrity_failed'">
+      <template v-if="!failure && !stages?.waiting && detail.result && detail.result.status !== 'integrity_failed'">
 
         <h3>执行结果</h3>
 

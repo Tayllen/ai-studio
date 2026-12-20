@@ -22,7 +22,7 @@ const states = new Map([
   ['design_queued', '待生成'], ['designing', '生成中'], ['awaiting_design', '待确认'],
   ['awaiting_start', '待启动开发'], ['approved', '等待开发'], ['developing', '开发中'], ['completed', '已完成'],
   ['failed', '失败'], ['interrupted', '已中断'], ['cancel_requested', '取消中'],
-  ['cancelled', '已取消'], ['paused', '已暂停'], ['verifying', '验收中']
+  ['cancelled', '已取消'], ['paused', '已暂停'], ['stage_waiting', '等待阶段环境'], ['verifying', '验收中']
 ])
 const jobs = shallowRef<DesignJob[]>([])
 const { selected: activeId, project: active, ready: monitorReady } = useMonitorProjects()

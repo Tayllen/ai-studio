@@ -84,6 +84,21 @@ def required_stacks(plan):
     return stacks
 
 
+def native_plan_gap(plan, needed, modules, stations):
+    """Permanent plan defects must not be masked by another offline native station."""
+    if any('react native' in str(v).lower() for v in [plan.get('frontend'), plan.get('targets')]):
+        return '不支持 React Native 原生验收'
+    names = str([plan.get(k) for k in ('platforms', 'targets', 'frontend')]).lower()
+    for role in ('android', 'ios'):
+        if 'flutter' in needed and role in names and not any(s['role'] == role for s in stations):
+            return '缺少对应原生工程或独立验收环境'
+    for module in modules:
+        if module['kind'] == 'flutter_native' and not any(
+                s['role'] in ('android', 'ios') and s['target'] == module['relative_path'] for s in stations):
+            return '缺少对应原生工程，不能只验证 Dart 源码'
+    return None
+
+
 def preflight(plan, available=None, *, requirement=None):
     needed = required_stacks(plan)
     available = inventory(needed) if available is None else available
@@ -117,17 +132,9 @@ def preflight(plan, available=None, *, requirement=None):
                                    for s in ("android", "ios")):
         blockers["native"] = "当前 Flutter 仅可验收 Web，不等同于原生安装包"
     stations = preflight_targets(paths, blockers)
-    if any('react native' in str(v).lower() for v in [plan.get('frontend'), plan.get('targets')]):
-        blockers['native'] = '不支持 React Native 原生验收'
-    # A declared target with missing project markers cannot borrow a sibling's readiness.
-    for role in ('android', 'ios'):
-        names = str([plan.get(k) for k in ('platforms', 'targets', 'frontend')]).lower()
-        if 'flutter' in needed and role in names and not any(s['role'] == role for s in stations):
-            blockers['native'] = '缺少对应原生工程或独立验收环境'
-    for module in modules:
-        if module['kind'] == 'flutter_native' and not any(
-                s['role'] in ('android','ios') and s['target'] == module['relative_path'] for s in stations):
-            blockers['native'] = '缺少对应原生工程，不能只验证 Dart 源码'
+    problem = native_plan_gap(plan, needed, modules, stations)
+    if problem:
+        blockers['native'] = problem
     try:
         from core.v4.acceptance_planning import validate_review
         validate_review(plan, requirement)

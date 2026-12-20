@@ -45,7 +45,7 @@ const stages: Record<string, string> = {
   design_queued: '设计排队中', designing: '设计中', awaiting_design: '待确认原型',
   awaiting_start: '待启动开发', approved: '等待开发', developing: '开发中', building: '构建中', testing: '测试中',
   verifying: '验收中', repairing: '修复中', delivering: '交付中', completed: '已完成',
-  pause_requested: '正在暂停', paused: '已暂停', cancel_requested: '正在取消',
+  pause_requested: '正在暂停', paused: '已暂停', stage_waiting: '等待阶段环境', cancel_requested: '正在取消',
   cancelled: '已取消', failed: '失败', interrupted: '已中断'
 }
 
@@ -95,6 +95,10 @@ export function mergeProjects(jobs: MonitorJob[], folders: Workspace[]): Monitor
     const folder = job.project_id === job.id ? byId.get(job.id) : undefined
     rows.set(job.id, {
       ...folder, id: job.id, job, ready: !!folder, agents: folder?.agents ?? {},
+      // The last workspace scan may still have running rows at a stage boundary.
+      ...(folder && job.status === 'stage_waiting' ? {
+        running: 0, status: folder.status === 'running' ? job.status : folder.status
+      } : {}),
       label: `${job.title} · ${stageName(job)} · ${job.id}`
     })
   }

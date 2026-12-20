@@ -10,7 +10,7 @@ from dashboard.backend.security import require_control, require_local
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, ConfigDict, Field
 
-from dashboard.backend.services.job_store import JobStore
+from dashboard.backend.services.job_store import JobStore, public_stages
 from dashboard.backend.services.plan_summary import read_plan_summary
 
 
@@ -66,7 +66,10 @@ def create_job(request: JobRequest):
 @router.get("/{job_id}")
 def get_job(job_id: str):
 
-    job = store.get(job_id)
+    try:
+        job = store.get(job_id)
+    except (ValueError, RecursionError, OverflowError):
+        raise HTTPException(409, "任务记录不一致") from None
 
     if job is None:
 
@@ -74,6 +77,17 @@ def get_job(job_id: str):
             404, "项目任务不存在"
         )
 
+    # Derived, not part of the signed plan. Live progress stays in result.stages.
+    if isinstance(job.get('plan'), dict):
+        try:
+            from core.v4.stages import preview
+            stages = public_stages(preview(job['plan']))
+        except (ImportError, ValueError, TypeError, KeyError, IndexError, AttributeError,
+                RecursionError, OverflowError):
+            # Legacy plans may not support grouping. Keep their existing detail available.
+            stages = None
+        if stages is not None:
+            job['stage_preview'] = stages
     return job
 
 
@@ -152,7 +166,7 @@ def pause_job(job_id: str):
 @router.post("/{job_id}/resume", dependencies=[Depends(require_local)])
 def resume_job(job_id: str):
     if not store.resume(job_id):
-        raise HTTPException(409, "任务尚未暂停或队列已满")
+        raise HTTPException(409, "当前状态或方案不允许恢复，或队列已满")
     return store.get(job_id)
 
 
@@ -191,7 +205,8 @@ async def workflow_events(job_id: str):
             elif idle >= 15:
                 yield ': heartbeat\n\n'
                 idle = 0
-            if item['status'] in ('paused', 'cancelled', 'failed', 'completed', 'interrupted', 'awaiting_approval', 'awaiting_design', 'awaiting_start'):
+            if item['status'] in ('paused', 'stage_waiting', 'cancelled', 'failed', 'completed', 'interrupted',
+                                  'awaiting_approval', 'awaiting_design', 'awaiting_start'):
                 return
             await asyncio.sleep(1)
             idle += 1

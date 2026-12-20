@@ -99,6 +99,7 @@ const roleNames: Record<string, string> = {
 }
 
 const statusNames: Record<string, string> = {
+  stage_waiting: '等待阶段环境',
   running: '运行中',
   generated: '代码生成完成',
   failed: '失败',
@@ -469,7 +470,7 @@ const memoryChart = computed(() =>
             <p>{{ agent.completed }} / {{ agent.total }} 个任务完成</p>
 
             <small>
-              {{ agent.current_tasks?.join(' / ') || '暂无运行任务' }}
+              {{ currentProject?.job?.status === 'stage_waiting' ? '暂无运行任务' : agent.current_tasks?.join(' / ') || '暂无运行任务' }}
             </small>
 
           </div>

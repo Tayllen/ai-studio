@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import uuid
 
@@ -22,6 +23,48 @@ MAX_QUEUED_JOBS = load_config()["MAX_QUEUED_JOBS"]
 def now():
 
     return datetime.now().astimezone().isoformat()
+
+
+def public_stages(value):
+    """Project only the stage contract, never diagnostics or nested task records."""
+    def identifiers(items):
+        return (isinstance(items, list) and len(items) <= 100
+                and all(isinstance(s, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', s) for s in items))
+
+    if not isinstance(value, dict):
+        return None
+    groups, blockers = value.get('groups'), value.get('blockers')
+    if not isinstance(groups, list) or not 1 <= len(groups) <= 4:
+        return None
+    if not identifiers(blockers) or not set(blockers) <= {'mini_program', 'native', 'device'}:
+        return None
+    output = {'groups': [], 'blockers': blockers}
+    seen = set()
+    for group in groups:
+        if not isinstance(group, dict) or group.get('id') not in ('base', 'mini_program', 'app', 'integration'):
+            return None
+        row = {'id': group['id']}
+        for key in ('tasks', 'done', 'waiting'):
+            items = group.get(key)
+            if not identifiers(items):
+                return None
+            row[key] = items
+        tasks, done, waiting = (set(row[k]) for k in ('tasks', 'done', 'waiting'))
+        if (not tasks or seen & tasks or len(seen) + len(tasks) > 100 or done & waiting
+                or not (done | waiting) <= tasks or any(g['id'] == row['id'] for g in output['groups'])
+                or any(len(set(row[k])) != len(row[k]) for k in ('tasks', 'done', 'waiting'))):
+            return None
+        seen.update(tasks)
+        output['groups'].append(row)
+    check = value.get('check')
+    if check is not None:
+        if (not isinstance(check, dict) or check.get('status') not in
+                ('passed', 'failed', 'environment_unavailable', 'verification_incomplete', 'not_run')
+                or any(type(check.get(k)) is not int or not 0 <= check[k] <= 1_000_000 for k in ('builds', 'tests'))
+                or (check['status'] == 'passed' and not (check['builds'] and check['tests']))):
+            return None
+        output['check'] = {k: check[k] for k in ('status', 'builds', 'tests')}
+    return output
 
 
 class JobStore:
@@ -109,6 +152,11 @@ class JobStore:
 
         if isinstance(data['plan'], dict):
             data['plan'].pop(designs.SOURCE_KEY, None)
+        result = data['result']
+        if isinstance(result, dict) and 'stages' in result:
+            stages = public_stages(result.pop('stages'))
+            if stages is not None:
+                result['stages'] = stages
         return data
 
     def submit(self, title, requirement):
@@ -361,7 +409,9 @@ class JobStore:
             waiting = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start')").fetchone()[0]
             if waiting >= MAX_QUEUED_JOBS:
                 return False
-            if not conn.execute("SELECT 1 FROM jobs WHERE id=? AND status='paused'", (job_id,)).fetchone():
+            if not conn.execute("""
+                SELECT 1 FROM jobs WHERE id=? AND status IN ('paused','stage_waiting')
+            """, (job_id,)).fetchone():
                 return False
             try:
                 if designs.next_status(conn, job_id, pin=True) != 'awaiting_start':
@@ -370,15 +420,16 @@ class JobStore:
                 return False
             return conn.execute("""
                 UPDATE jobs SET status='awaiting_start', error=NULL, result=NULL, updated_at=?
-                WHERE id=? AND status='paused' AND plan IS NOT NULL
+                WHERE id=? AND status IN ('paused','stage_waiting') AND plan IS NOT NULL
             """, (now(), job_id)).rowcount == 1
 
     def cancel(self, job_id):
         with self.connect() as conn:
             return conn.execute("""
-                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start','paused')
-                    THEN 'cancelled' ELSE 'cancel_requested' END, updated_at=?
-                WHERE id=? AND status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start','paused',
+                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start','paused','stage_waiting')
+                    THEN 'cancelled' ELSE 'cancel_requested' END,
+                    result=CASE WHEN status='stage_waiting' THEN NULL ELSE result END, updated_at=?
+                WHERE id=? AND status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start','paused','stage_waiting',
                     'planning', 'designing','developing','verifying','building','testing','repairing','pause_requested')
             """, (now(), job_id)).rowcount == 1
 
@@ -406,9 +457,15 @@ class JobStore:
     def finish(self, job_id, success, result=None, error=None):
 
         status = "completed" if success else "failed"
+        if isinstance(result, dict) and result.get('status') == 'stage_waiting':
+            if success or result.get('success') is not False:
+                raise ValueError("等待阶段环境不能标记为交付成功")
+            status, error = 'stage_waiting', None
 
         with self.connect() as conn:
 
+            # Serialize the stage boundary with pause/cancel. Never turn a
+            # planning, design or final delivery result into resumable work.
             cursor = conn.execute("""
                 UPDATE jobs
                 SET status = CASE status WHEN 'cancel_requested' THEN 'cancelled'
@@ -417,6 +474,9 @@ class JobStore:
                     error = CASE WHEN status IN ('cancel_requested','pause_requested') THEN NULL ELSE ? END,
                     updated_at = ?
                 WHERE id = ?
+                AND (? != 'stage_waiting' OR status IN ('pause_requested','cancel_requested')
+                     OR (plan IS NOT NULL AND status IN
+                         ('developing','verifying','building','testing','repairing')))
                 AND status IN (
                     'planning', 'designing',
                     'developing',
@@ -434,6 +494,7 @@ class JobStore:
                 error,
                 now(),
                 job_id,
+                status,
             ))
 
             if cursor.rowcount != 1:
@@ -441,8 +502,6 @@ class JobStore:
                 raise RuntimeError("当前任务状态不允许结束")
 
     def attach_project(self, job_id, project_id):
-
-        import re
 
         if not re.fullmatch(
             r"[A-Za-z0-9_-]+",

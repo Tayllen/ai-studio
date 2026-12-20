@@ -18,6 +18,7 @@ function helper(name, imports = {}) {
   return exports
 }
 const diagnostics = helper('jobFailure')
+const stages = helper('executionStages', { './jobFailure': diagnostics })
 const planning = helper('planAcceptance', { './jobFailure': diagnostics, './workflow': helper('workflow') })
 const source = compileScript(descriptor, { id: 'fixture' }).content
 const javascript = ts.transpileModule(source, { compilerOptions: {
@@ -44,6 +45,8 @@ const data = { thread: 'test-thread', nodes: [], events: [], checkpoints: [], co
 const imports = {
   '../utils/jobFailure': diagnostics,
   '../utils/planAcceptance': planning,
+  '../utils/executionStages': stages,
+  '../components/ExecutionStages.vue': { default: {} },
   '../components/PlanAcceptance.vue': { default: {} }, // real SFC mounted in development-errors.test.mjs
   vue: { ...vue, onMounted: () => {}, onUnmounted: fn => { cleanup = fn } },
   'element-plus': {
@@ -69,6 +72,10 @@ async function request(url, options) {
   if (start) {
     assert.deepEqual(JSON.parse(options.body), { updated_at:job.updated_at })
     if (key !== 'fixture') return { ok:false, status:401, json:async()=>({detail:key}) }
+  }
+  if (currentJob.status === 'stage_waiting') {
+    assert.match(url,/\/(resume|cancel)$/); assert.equal(options.body,undefined)
+    return {ok:true,json:async()=>({...job,status:url.endsWith('/resume') ? 'awaiting_start' : 'cancelled',result:null})}
   }
   if (url.endsWith('/retry') && currentJob.result?.status === 'planning_incomplete' && currentJob.plan === null) {
     return { ok: true, json: async () => ({ ...currentJob, status: 'queued', result: null, error: null }) }
@@ -289,6 +296,104 @@ async function checkPlanning(vm) {
   assert.equal(vm.jobs.value[0].status,'queued'); assert.equal(vm.acceptance.value,null)
   assert.equal(prompts.length,initial[2]); assert.deepEqual(posts.slice(initial[0]),['approve','retry'].map(op=>`/api/jobs/${job.id}/${op}`))
 }
+async function checkStages(vm) {
+  const { executionStages } = stages
+  const file = path.join(__dirname,'../src/components/ExecutionStages.vue')
+  const panel = parse(fs.readFileSync(file,'utf8'), {filename:file})
+  assert.deepEqual(panel.errors,[])
+  const component = compileScript(panel.descriptor,{id:'stage-fixture',inlineTemplate:true})
+  const compiled = {}
+  new Function('exports','require',ts.transpileModule(component.content, {compilerOptions:{
+    module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022
+  }}).outputText)(compiled, key => {assert.equal(key,'vue');return vue})
+  const render = view => require('vue/server-renderer').renderToString(vue.h(compiled.default,{view}))
+  const preview = {groups:[{id:'app',tasks:['P01','P02'],done:['P01'],waiting:['P02']}],
+    blockers:['native'],check:{status:'passed',builds:99,tests:99}}
+  const actual = {groups:[
+    {id:'base',tasks:['T1','T2'],done:['T1','T2'],waiting:[]},
+    {id:'mini_program',tasks:['T3'],done:[],waiting:['T3']},
+    {id:'app',tasks:['T4'],done:['T4'],waiting:[]},
+    {id:'integration',tasks:['T5'],done:[],waiting:['T5']}
+  ],blockers:['mini_program','device','device'],check:{status:'passed',builds:1,tests:2}}
+  const waiting = {...job,status:'stage_waiting',stage_preview:preview,result:{status:'stage_waiting',success:false,stages:actual}}
+  const original = structuredClone(waiting)
+  assert.equal(executionStages(job),null); assert.equal(executionStages({stage_preview:null,result:{stages:null}}),null)
+  assert.equal(executionStages({stage_preview:{groups:[],blockers:[]}}),null)
+  assert.equal(executionStages({result:{stages:{check:actual.check}}}),null)
+  const duplicate = executionStages({result:{stages:{...actual,groups:[actual.groups[0],{...actual.groups[0],id:'app'}]}}})
+  assert(duplicate.incomplete); assert.equal(duplicate.groups.length,1); assert.equal(duplicate.check.label,'记录待核对')
+  const projection = executionStages({...job,stage_preview:preview})
+  assert(projection.preview && !projection.actual); assert.equal(projection.groups[0].done,null)
+  assert.equal(projection.check,null); assert.equal(projection.groups[0].waiting,1)
+  const previewHtml = await render(projection)
+  assert.match(previewHtml,/阶段预估[\s\S]*不是执行结果[\s\S]*原生应用[\s\S]*P01/)
+  assert.doesNotMatch(previewHtml,/已完成|阶段验证：|通过|99/)
+  const view = executionStages(waiting)
+  assert(view.waiting && view.actual && !view.preview && !view.incomplete)
+  assert.deepEqual(view.groups.map(g=>[g.id,g.done,g.waiting]),[['base',2,0],['mini_program',0,1],['app',1,0],['integration',0,1]])
+  assert.deepEqual(view.blockers,['微信小程序','设备集成测试'])
+  assert.equal(view.check.tests,2); assert.equal(view.check.label,'通过')
+  assert.doesNotMatch(JSON.stringify(view),/P01|P02|原生应用|99/)
+  const html = await render(view)
+  assert.match(html,/实际执行记录[\s\S]*单独授权启动[\s\S]*阶段验证：通过[\s\S]*不能替代全部验收/)
+  assert.doesNotMatch(html,/<button|<input|P01|99/)
+  assert.deepEqual(JSON.parse(planning.detailJson(waiting.result,'result')),{status:'stage_waiting',success:false})
+  assert.deepEqual(waiting,original)
+  for (const [status,label] of Object.entries({passed:'通过',failed:'未通过',environment_unavailable:'环境未就绪',
+      verification_incomplete:'验证证据不足',not_run:'未执行'})) {
+    const data = executionStages({result:{stages:{...actual,check:{status,builds:1,tests:3}}}})
+    assert.equal(data.check.label,label); assert.equal(data.check.builds,1)
+  }
+  for (const [builds,tests] of [[0,1],[1,0],[0,0]]) {
+    const data = executionStages({result:{stages:{...actual,check:{status:'passed',builds,tests}}}})
+    assert.equal(data.check.label,'记录待核对')
+    assert.doesNotMatch(await render(data),/阶段验证：通过/)
+  }
+  const hidden = '<img src=x onerror=RAW_STAGE>'
+  const bad = executionStages({...waiting,result:{stages:{groups:[
+    {id:'__proto__',tasks:[hidden]}, {id:'base',tasks:['T1'],done:['T1'],waiting:['T1']},
+    {id:'app',tasks:['T2'],done:['OTHER'],waiting:[hidden]}, {id:'integration',tasks:Array(101).fill('HUGE')}],
+    blockers:[hidden,'constructor','native'],check:{status:'passed',builds:-1,tests:'3',detail:hidden}}}})
+  assert(bad.incomplete); assert.equal(bad.groups.length,2); assert.deepEqual(bad.blockers,['原生应用'])
+  assert(bad.groups.every(g=>g.done === null && g.waiting === null))
+  assert.deepEqual(bad.check,{label:'记录待核对',builds:null,tests:null})
+  assert.doesNotMatch(await render(bad),/RAW_STAGE|HUGE|OTHER|P01|constructor|阶段验证：通过/)
+  for (const invalid of [false,'RAW_STAGE',[],{groups:[null],blockers:'RAW_STAGE'}]) {
+    const safe = executionStages({...waiting,result:{stages:invalid}})
+    assert(safe.incomplete && safe.waiting); assert.doesNotMatch(JSON.stringify(safe),/RAW_STAGE|P01/)
+  }
+  const graph = helper('planGraph',{'../services/monitorProjects':{}})
+  const stale = [{id:'T1',status:'completed'},{id:'T2',status:'running',elapsed_ms:600,wait_ms:5}]
+  const rows = graph.mergedTasks('stage_waiting',null,stale,true)
+  assert.deepEqual(rows.map(row=>row.status),['completed','stage_waiting']); assert.equal(rows[1].elapsed_ms,undefined)
+  assert.equal(stale[1].status,'running')
+  const start = posts.length, asks = prompts.length, confirms = confirmations.length
+  currentJob = {...job,stage_preview:preview}; vm.jobs.value = [currentJob]; await vm.openDetail(currentJob)
+  const feed = streams.at(-1), connections = streams.length
+  assert(vm.stages.value.preview); assert(!feed.closed)
+  feed.update({status:'stage_waiting',workflow:data})
+  assert(feed.closed); assert.equal(vm.streamState.value,'最近记录'); assert.equal(vm.jobs.value[0].status,'stage_waiting')
+  feed.update({status:'developing',workflow:null}); assert.equal(vm.detail.value.status,'stage_waiting')
+  currentJob = waiting; vm.jobs.value = [waiting]; await vm.openDetail(waiting)
+  assert(vm.stages.value.actual); assert.equal(vm.failure.value,null); assert.equal(streams.length,connections)
+  assert.equal(vm.states.stage_waiting,'等待阶段环境'); assert(vm.settled.includes('stage_waiting'))
+  assert(vm.mayResume.includes('stage_waiting') && vm.mayCancel.includes('stage_waiting') && !vm.mayPause.includes('stage_waiting'))
+  for (const name of ['pause','approve','retry','start']) await vm.action(waiting,name)
+  await vm.startDevelopment(waiting)
+  assert.equal(posts.length,start); assert.equal(confirmations.length,confirms); assert.equal(prompts.length,asks)
+  const held = vm.action(waiting,'resume'); vm.jobs.value = [{...waiting,status:'cancelled'}]; await held
+  assert.equal(posts.length,start)
+  vm.jobs.value = [{...waiting}]
+  const staleResume = vm.action(vm.jobs.value[0],'resume')
+  vm.jobs.value[0].updated_at = 'new'; await staleResume; assert.equal(posts.length,start)
+  vm.jobs.value = [waiting]; await vm.action(waiting,'resume')
+  assert.match(confirmations.at(-1),/待启动开发.*授权启动/)
+  assert.equal(vm.detail.value.status,'awaiting_start'); assert.equal(vm.stages.value,null)
+  vm.jobs.value = [waiting]; await vm.openDetail(waiting); await vm.action(waiting,'cancel')
+  assert.equal(vm.detail.value.status,'cancelled'); assert.equal(vm.stages.value,null)
+  assert.equal(prompts.length,asks); assert.equal(streams.length,connections)
+  assert.deepEqual(posts.slice(start),['resume','cancel'].map(name=>`/api/jobs/${job.id}/${name}`))
+}
 async function test() {
   const vm = compiled.default.setup({}, { expose() {}, emit: (...args) => emitted.push(args) })
   checkFailures(vm)
@@ -393,9 +498,10 @@ async function test() {
   failures.length=0
   rejected = false
   await checkPlanning(vm)
+  await checkStages(vm)
   cleanup()
   assert(streams.every(stream => stream.closed))
   assert.deepEqual(failures, [])
-  console.log('Vue setup: safe failures, bounded plan review, routing, approval gates and retry, credential-free controls, start credential scope, stale binding, wrong key and duplicate click OK')
+  console.log('Vue setup: stage preview/records, stopped SSE and explicit resume, safe failures, bounded plan review, routing, approval gates and retry, credential-free controls, start credential scope, stale binding, wrong key and duplicate click OK')
 }
 test().catch(error => { console.error(error); process.exitCode = 1 })

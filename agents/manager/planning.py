@@ -124,6 +124,9 @@ JSON结构示例：
 Node 使用 npm、package-lock.json、build/test 脚本，测试输出 TAP、Jest 或 Vitest 统计。
 Java 选择 Maven 或 Gradle，Go 使用 go.mod，Rust 使用 Cargo.lock。
 Flutter 每个应用、共享包和独立测试工程均提供 pubspec.yaml 和 pubspec.lock。Web 结果不替代独立原生、微信编译和设备验收。
+多端项目一次规划全部目标，按真实依赖拆分：基础服务、Web/H5/管理端及其独立测试，微信小程序及测试，App及设备测试，最后跨端联验。
+将小程序项目放在独立目录，保留 app.json、project.config.json；App 保留原生工程标记。不要把基础交付物和未就绪终端混进同一任务。
+各端复用公共协议，跨端验收必须依赖相应端的开发和测试任务。不得伪造就绪状态、删掉终端或用 Web 测试代替真机。
 用户提供编号验收场景时，在方案中输出 acceptance_plan.case_count 和 cases，逐一保留所有场景。
 每项必须有 id、requirements（需求编号数组）、development_tasks、implementation_files、test_tasks、test_file、expected。
 落实到实际任务、唯一文件归属和独立 tester，不能把跳过、计划或预计结果计为通过；禁止代替独立审查和业务验收签署。

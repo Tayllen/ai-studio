@@ -37,7 +37,7 @@ class MonitorJobsTest(unittest.TestCase):
         old = ['queued', 'planning', 'awaiting_approval', 'awaiting_start', 'approved', 'design_queued',
                'designing', 'awaiting_design', 'developing', 'building', 'testing',
                'repairing', 'verifying', 'delivering', 'pause_requested', 'paused',
-               'cancel_requested']
+               'stage_waiting', 'cancel_requested']
         self.insert([(i, s, None, None) for i, s in enumerate(old)])
         self.insert([(30 + i, s, None, None) for i, s in enumerate(
             ['failed', 'cancelled', 'completed', 'interrupted'])])

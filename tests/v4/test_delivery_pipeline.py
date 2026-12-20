@@ -215,6 +215,82 @@ class DockerAcceptanceTests(unittest.TestCase):
             self.assertEqual((self.root/name).read_text(), data)
         self.assertFalse(list((self.base/'artifacts').glob('*/release_*')))
 
+    def test_staged_worker_real_base_wait_and_unproven_terminal_never_released(self):
+        from core.v4 import receipts
+        from dashboard.backend.services.job_store import JobStore
+        from dashboard.backend.services import designs
+        with patch('signal.signal'):
+            from dashboard.backend.worker.main import Worker
+
+        def item(key, role, files, *deps):
+            return dict(id=key, title=key, description='fixture', role=role,
+                        dependencies=list(deps), deliverables=list(files))
+
+        code = {
+            'api': {'backend/main.py': 'def total(): return 42\n'},
+            'qa': {'tests/backend/test_total.py': 'import unittest\nfrom backend.main import total\n'
+                   'class Check(unittest.TestCase):\n    def test_total(self): self.assertEqual(total(),42)\n'},
+            'wx': {'frontend/h5/miniprogram/app.json': '{"pages":["home"]}',
+                   'frontend/h5/miniprogram/project.config.json': '{"projectname":"fixture"}'},
+            'end': {'tests/e2e/test_terminal.py': 'import unittest\nclass End(unittest.TestCase):\n'
+                    '    def test_fixture(self): self.assertTrue(True)\n'},
+        }
+        plan = dict(tasks=[item('end','tester',code['end'],'qa','wx'),
+                           item('wx','frontend_h5',code['wx'],'api'),
+                           item('qa','tester',code['qa'],'api'), item('api','backend',code['api'])])
+        self.enterContext(patch.object(receipts, 'STORE', self.base / 'trust'))
+        jobs = JobStore(self.base/'jobs.db')
+        worker = Worker.__new__(Worker)
+        worker.store, worker.adapter = jobs, development.DevelopmentAdapter()
+        jid = jobs.submit('offline fixture', 'synthetic web and terminal')['id']
+        jobs.claim_next()
+        jobs.save_plan(jid, plan)
+        self.assertTrue(jobs.approve(jid))
+        request = designs.generation_input(jobs, jobs.claim_next())
+        designs.publish(jobs, jid, request, dict(summary='fixture', css='', screens=[
+            dict(id='home', title='home', html='<main>Fixture</main>')]))
+        designs.decide(jobs, jid, 1, designs.preview(jobs, jid, 1)['sha256'])
+        root = self.base / 'projects' / jid
+        issued = []
+
+        def reply(role, prompt):
+            current, = [t for t in TaskStore(root).get_tasks() if t['status'] == 'running']
+            issued.append(current['id'])
+            return json.dumps(dict(files=[dict(path=name,content=text)
+                                          for name,text in code[current['id']].items()]))
+
+        def start():
+            self.assertEqual(jobs.get(jid)['status'], 'awaiting_start')
+            self.assertIsNone(jobs.claim_next())
+            self.assertTrue(jobs.start(jid, jobs.get(jid)['updated_at']))
+            with patch('core.v4.model_limiter.LimitedModelRouter.invoke', side_effect=reply):
+                worker.process_job(jobs.claim_next())
+            return jobs.get(jid)
+
+        first = start()
+        self.assertEqual(first['status'], 'stage_waiting', first['error'])
+        self.assertEqual(first['result']['stages']['check'], dict(status='passed', builds=1, tests=1))
+        self.assertEqual(issued, ['api','qa'])
+        self.assertEqual(TaskStore(root).summary(), {'completed':2, 'pending':2})
+        self.assertFalse((root/'frontend/h5/miniprogram/app.json').exists())
+        self.assertFalse(list((self.base/'artifacts').glob('*/release_*')))
+        self.assertIsNone(jobs.claim_next())
+        self.assertTrue(jobs.resume(jid))
+        again = start()
+        self.assertEqual(first['result']['thread_id'], again['result']['thread_id'])
+        self.assertEqual(again['status'], 'stage_waiting')
+        self.assertEqual(len(list((self.base/'logs/sandbox').glob('*.json'))), 2)
+        self.assertTrue(jobs.resume(jid))
+        # Readiness alone is not a receipt for a frozen source revision.
+        with patch.object(receipts, 'ready', return_value=True):
+            outcome = start()
+        self.assertEqual(issued, ['api','qa','wx','end'])
+        self.assertEqual(outcome['status'], 'failed')
+        self.assertEqual(outcome['result']['status'], 'verification_incomplete')
+        self.assertEqual(outcome['result']['routing']['role'], 'reviewer')
+        self.assertTrue(all(t['attempts'] == 1 for t in TaskStore(root).get_tasks()))
+        self.assertFalse(list((self.base/'artifacts').glob('*/release_*')))
+
     def test_mixed_html_contract_and_python(self):
         self.put({'frontend/web/index.html': '<!doctype html><title>Offline</title>\n',
                   'tests/frontend/web/test_page.py': 'import unittest\nfrom pathlib import Path\n'

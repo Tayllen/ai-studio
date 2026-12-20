@@ -19,7 +19,7 @@ const counters = [
   ['pending', '等待'], ['blocked', '阻塞'], ['failed', '失败']
 ] as const
 const workspaceStates: Record<string, string> = {
-  running: '运行中', generated: '代码已生成', failed: '失败', pending: '等待中', completed: '已完成'
+  running: '运行中', generated: '代码已生成', failed: '失败', pending: '等待中', completed: '已完成', stage_waiting: '等待阶段环境'
 }
 
 function hasProgress(row: MonitorProject) {
@@ -136,7 +136,9 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
           </el-table-column>
           <el-table-column prop="title" label="任务名称" min-width="210" />
           <el-table-column label="状态" min-width="105">
-            <template #default="{ row }">{{ stateNames[row.status] || row.status }}</template>
+            <template #default="{ row }">
+              {{ project?.job?.status === 'stage_waiting' && row.status === 'running' ? stateNames.stage_waiting : stateNames[row.status] || row.status }}
+            </template>
           </el-table-column>
           <el-table-column prop="attempts" label="尝试次数" min-width="100" />
           <el-table-column label="依赖关系" min-width="160">

@@ -48,7 +48,7 @@ const prototypes: Record<string, Activity> = {
 }
 const inactive: Record<string, string> = {
   failed: '任务失败', cancelled: '任务已取消', interrupted: '任务已中断',
-  cancel_requested: '正在取消', paused: '已暂停', pause_requested: '正在暂停',
+  cancel_requested: '正在取消', paused: '已暂停', stage_waiting: '等待阶段环境', pause_requested: '正在暂停',
   completed: '任务已完成', awaiting_start: '待启动开发', approved: '等待开发'
 }
 
