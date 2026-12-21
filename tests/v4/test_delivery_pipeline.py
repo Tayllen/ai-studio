@@ -193,6 +193,51 @@ class DockerAcceptanceTests(unittest.TestCase):
         self.assertEqual(first['delivery']['release_id'], resumed['delivery']['release_id'])
         self.assertEqual(len(list((self.base / 'logs/quality').glob('*.json'))), 2)
 
+    def test_quota_in_repair_never_reissues_generation_or_delivers_partial_work(self):
+        from providers.failures import ProviderFailure
+        from core.v4.run_control import snapshot
+        tasks = [dict(id='api', title='api', description='demo', role='backend', dependencies=[],
+                      deliverables=['backend/main.py']),
+                 dict(id='qa', title='qa', description='demo', role='tester', dependencies=['api'],
+                      deliverables=['tests/test_main.py'])]
+        job = dict(id='job_0123456789abcdea', project_id=None, plan={'tasks': tasks}, requirement='offline repair')
+        adapter = development.DevelopmentAdapter()
+        root = adapter.initialize_project(job)
+        def message(path, content):
+            return json.dumps({'files': [dict(path=path, content=content)]})
+        original = 'def value(): return missing_value\n'
+        fixed = 'def value(): return 42\n'
+        responses = [message('backend/main.py', original),
+                     message('tests/test_main.py', 'import unittest\nfrom backend.main import value\n'
+                             'class API(unittest.TestCase):\n def test_value(self): self.assertEqual(value(), 42)\n'),
+                     message('backend/main.py', 'def value(): return second_missing_value\n'),
+                     ProviderFailure('provider_quota', 'codex', 429), message('backend/main.py', fixed)]
+        with patch('core.v4.model_limiter.LimitedModelRouter.invoke', side_effect=responses) as local:
+            waiting = adapter.execute(job, root, control=lambda stage: None)
+            self.assertEqual(waiting['status'], 'quota_waiting', waiting)
+            self.assertFalse(waiting['success'])
+            self.assertEqual(snapshot(root)['stage'], 'repairing')
+            self.assertEqual(snapshot(root)['completed'], 2)
+            self.assertEqual((root / 'backend/main.py').read_text(), original)
+            self.assertFalse(list((self.base / 'artifacts').glob('*/release_*')))
+            job.update(project_id=root.name, auto_thread=waiting['thread_id'])
+            self.assertEqual(adapter.initialize_project(job), root)
+            done = adapter.execute(job, root, control=lambda stage: None)
+            self.assertTrue(done['success'], done)
+            self.assertEqual(done['thread_id'], waiting['thread_id'])
+            self.assertEqual(local.call_count, 5)
+            self.assertEqual(local.call_args_list[3], local.call_args_list[4])
+            self.assertIn('second_missing_value', local.call_args_list[4].args[1])
+            self.assertEqual([call.args[0] for call in local.call_args_list],
+                             ['backend', 'tester', 'backend', 'backend', 'backend'])
+            self.assertEqual([r['attempts'] for r in TaskStore(root).get_tasks()], [1, 1])
+            self.assertEqual((root / 'backend/main.py').read_text(), fixed)
+            with TaskStore(root).session() as db:
+                self.assertFalse(db.execute('SELECT 1 FROM workflow_repair_drafts').fetchone())
+            self.assertNotIn('second_missing_value', repr(snapshot(root)))
+            self.assertEqual(len(list((self.base / 'artifacts').glob('*/release_*'))), 1)
+            self.assertTrue(ArtifactManager().verify(Path(done['delivery']['delivery_path'])))
+
     def test_assertion_only_routes_to_tester_without_source_change(self):
         tasks = [dict(id='api', title='api', description='demo', role='backend', dependencies=[],
                       deliverables=['backend/main.py']),

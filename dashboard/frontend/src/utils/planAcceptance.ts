@@ -121,6 +121,7 @@ export function detailJson(value: unknown, kind: 'plan' | 'result') {
     delete copy.review
     delete copy.routing
     delete copy.stages
+    delete copy.wait
   } else {
     for (const [key, field] of [['acceptance', 'review'], ['acceptance_plan', 'cases']] as const) {
       const data = copy[key]

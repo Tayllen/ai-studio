@@ -7,7 +7,7 @@ from pathlib import Path
 
 from dashboard.backend.services.job_store import JobStore
 from dashboard.backend.worker.development import DevelopmentAdapter
-from dashboard.backend.services import designs
+from dashboard.backend.services import auto_resume, designs
 from dashboard.backend.worker import design
 
 from core.v4.process_lock import execution_lock, GLOBAL_LOCK
@@ -94,6 +94,9 @@ class Worker:
 
             elif job["status"] == "developing":
 
+                if self.store.set_stage(job_id):
+                    self.store.finish(job_id, success=False)
+                    return
                 job = designs.approved_job(self.store, job)
 
                 root = self.adapter.initialize_project(
@@ -105,6 +108,9 @@ class Worker:
                     root.name,
                 )
 
+                if self.store.set_stage(job_id):
+                    self.store.finish(job_id, success=False)
+                    return
                 result = self.adapter.execute(
                     job,
                     root,
@@ -117,7 +123,7 @@ class Worker:
                     job_id,
                     success=bool(result["success"]),
                     result=result,
-                    error=None if result["success"]
+                    error=None if result["success"] or result["status"] in auto_resume.WAITING
                     else {
                         "stage_waiting": None,
                         "generation_failed": "代码生成失败，尚未进入构建和测试。请查看工作流中的节点错误。",

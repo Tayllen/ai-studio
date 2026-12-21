@@ -3,6 +3,8 @@ import { computed } from 'vue'
 import { Activity, CircleAlert, CircleCheck, Clock3 } from 'lucide-vue-next'
 import { stageName, type MonitorJob } from '../services/monitorProjects'
 import type { DesignStage } from '../services/planSummary'
+import { isModelWait } from '../utils/modelWait'
+import WaitTime from './WaitTime.vue'
 
 const props = defineProps<{ job: MonitorJob; ready: boolean; showSteps?: boolean; designStage?: DesignStage | null }>()
 
@@ -36,6 +38,7 @@ function clock(seconds: number) {
 }
 const label = computed(() => stageName(props.job))
 const note = computed(() => {
+  if (isModelWait(props.job.status)) return '开发暂时停止，项目尚未交付。请在「开发任务」查看等待详情、暂停或手动继续。'
   if (props.designStage === 'failed') return '原型设计失败，开发计划已保存。请在「开发任务」中查看原因并重试。'
   if (props.job.status === 'failed' && props.job.failure_kind === 'planning_deadline') {
     return '本地规划时限已到，未取得完整方案。可在「系统设置」检查规划时限，未自动重试。'
@@ -85,6 +88,8 @@ const steps = computed(() => {
       <time v-if="updated" :datetime="job.updated_at">更新于 {{ updated }}</time>
     </div>
     <div class="info"><code>{{ job.id }}</code><span v-if="note">{{ note }}</span></div>
+    <WaitTime v-if="isModelWait(job.status) && job.auto_resume === true" :at="job.resume_at ?? null"
+      label="已授权自动尝试" attempt />
     <div v-if="call" class="call" :class="{ quiet: call.phase === 'waiting' }" aria-label="项目经理模型调用">
       <strong>{{ activityLabels[call.phase] }}</strong>
       <span>Codex · {{ call.model === 'default' ? '默认模型' : call.model }}</span>

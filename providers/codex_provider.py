@@ -93,8 +93,16 @@ class CodexProvider:
                 last_error = event
             elif event_type == 'turn.failed':
                 failure = codex_failure(event, result.stderr)
-                if failure.code == 'provider' and not failure.status and last_error:
-                    failure = codex_failure(last_error, result.stderr)
+                if last_error:
+                    previous = codex_failure(last_error)
+                    if failure.code == 'provider' and not failure.status:
+                        failure = previous
+                    elif failure.code == 'provider_rate' and previous.code in (
+                            'provider_quota', 'provider_balance', 'provider_rate'):
+                        # Some CLI versions reduce a structured exhausted limit to a
+                        # generic 429 in turn.failed. Keep the explicit reason/deadline.
+                        failure = ProviderFailure(previous.code, 'codex', failure.status or previous.status,
+                                                  retry_after=max(failure.retry_after, previous.retry_after))
                 raise failure
 
         if result.returncode != 0 or not completed:

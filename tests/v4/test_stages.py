@@ -215,6 +215,30 @@ class Graph(TestCase):
         self.assertEqual(len(self.delivery.call_args.kwargs['expected_outputs']),sum(len(t['deliverables']) for t in PLAN['tasks']))
         self.delivery.return_value.run.assert_called_once_with(self.root)
 
+    def test_automatic_quota_resume_does_not_add_newly_ready_targets(self):
+        from providers.failures import ProviderFailure
+        def wait(role, prompt):
+            if role == 'tester':
+                raise ProviderFailure('provider_quota', 'codex')
+            return self.answer(role, prompt)
+        self.invoke.side_effect = wait
+        active = lambda stage: None
+        first = self.run_graph(control=active)
+        self.assertEqual(first['status'], 'quota_waiting')
+        self.assertEqual(self.issued, ['api'])
+        self.local.assert_not_called()
+        self.ready.update(ALL)
+        self.invoke.side_effect = self.answer
+        second = self.run_graph(control=active, auto_thread=first['thread_id'])
+        self.assertEqual(second['status'], 'stage_waiting')
+        self.assertEqual(waiting(second['stages']), {'mini', 'app', 'device', 'join'})
+        self.assertEqual(self.issued, ['api', 'qa'])
+        self.delivery.assert_not_called()
+        final = self.run_graph(control=active)
+        self.assertEqual(final['thread_id'], first['thread_id'])
+        self.assertEqual(self.issued, ['api', 'qa', 'mini', 'app', 'device', 'join'])
+        self.assertEqual(final['status'], 'verification_incomplete')
+
     def test_ready_app_branch_need_not_wait_for_independent_mini(self):
         self.ready.update(ALL - WX)
         report = self.run_graph()

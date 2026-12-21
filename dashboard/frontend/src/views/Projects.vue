@@ -3,6 +3,7 @@ import { ref, shallowRef, watch } from 'vue'
 import { api } from '../services/api'
 import { planningFailure, stageName, useMonitorProjects, type MonitorProject } from '../services/monitorProjects'
 import { roleNames, stateNames, type Task } from '../utils/workflow'
+import { isIdleWait, modelWaitNames } from '../utils/modelWait'
 import JobStage from '../components/JobStage.vue'
 
 interface ProjectDetail {
@@ -19,6 +20,7 @@ const counters = [
   ['pending', '等待'], ['blocked', '阻塞'], ['failed', '失败']
 ] as const
 const workspaceStates: Record<string, string> = {
+  ...modelWaitNames,
   running: '运行中', generated: '代码已生成', failed: '失败', pending: '等待中', completed: '已完成', stage_waiting: '等待阶段环境'
 }
 
@@ -137,7 +139,7 @@ watch(() => project.value?.ready ? project.value.id : '', (id, _, onCleanup) => 
           <el-table-column prop="title" label="任务名称" min-width="210" />
           <el-table-column label="状态" min-width="105">
             <template #default="{ row }">
-              {{ project?.job?.status === 'stage_waiting' && row.status === 'running' ? stateNames.stage_waiting : stateNames[row.status] || row.status }}
+              {{ project?.job && isIdleWait(project.job.status) && row.status === 'running' ? stateNames[project.job.status] : stateNames[row.status] || row.status }}
             </template>
           </el-table-column>
           <el-table-column prop="attempts" label="尝试次数" min-width="100" />

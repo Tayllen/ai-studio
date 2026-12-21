@@ -19,6 +19,7 @@ const devices = [
   { name: '桌面', width: 1280, icon: Monitor }
 ]
 const states = new Map([
+  ['quota_waiting', '等待额度重置'], ['rate_waiting', '等待限流解除'],
   ['design_queued', '待生成'], ['designing', '生成中'], ['awaiting_design', '待确认'],
   ['awaiting_start', '待启动开发'], ['approved', '等待开发'], ['developing', '开发中'], ['completed', '已完成'],
   ['failed', '失败'], ['interrupted', '已中断'], ['cancel_requested', '取消中'],

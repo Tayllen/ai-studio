@@ -1,3 +1,5 @@
+import { isIdleWait, modelWaitNames } from './modelWait'
+
 export interface Task {
   id: string
   title: string
@@ -25,6 +27,7 @@ export const roleNames: Record<string, string> = {
 }
 
 export const stateNames: Record<string, string> = {
+  ...modelWaitNames,
   planned: '待执行', awaiting_start: '待启动开发', approved: '等待开发', unknown: '执行状态未知', paused: '已暂停', stopped: '已停止',
   pause_requested: '正在暂停', cancel_requested: '正在取消', stage_waiting: '等待阶段环境',
   pending: '等待执行',
@@ -37,7 +40,7 @@ export const stateNames: Record<string, string> = {
 export function stateColor(status: string): string {
 
   const colors: Record<string, string> = {
-    planned: '#97aac5', unknown: '#91a2ba', paused: '#f6bd60', stage_waiting: '#f6bd60', stopped: '#aab7c6',
+    planned: '#97aac5', unknown: '#91a2ba', paused: '#f6bd60', stopped: '#aab7c6',
     pending: '#8190a7',
     running: '#5797ff',
     completed: '#35d6ac',
@@ -45,7 +48,7 @@ export function stateColor(status: string): string {
     blocked: '#f6bd60'
   }
 
-  return colors[status] || '#8190a7'
+  return isIdleWait(status) ? '#f6bd60' : colors[status] || '#8190a7'
 }
 
 // For an edge spanning multiple columns, use the 36px gutter between

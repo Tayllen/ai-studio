@@ -1,13 +1,14 @@
 import json
 import re
 import sqlite3
+import time
 import uuid
 
 from datetime import datetime
 from contextlib import contextmanager
 
 from dashboard.backend.settings import DASHBOARD_ROOT
-from dashboard.backend.services import designs
+from dashboard.backend.services import auto_resume as grants, designs
 from dashboard.backend.services.planning_activity import read_activity
 from providers.failures import MESSAGES
 from core.v4.design_review import tag_plan
@@ -65,6 +66,22 @@ def public_stages(value):
             return None
         output['check'] = {k: check[k] for k in ('status', 'builds', 'tests')}
     return output
+
+
+def _wait_result(status, result, plan, project_id):
+    """Allowlist the whole waiting envelope, not just its nested reason."""
+    result = result if isinstance(result, dict) else {}
+    wait, valid = grants.wait_fields(status, result.get('wait'), plan)
+    clean = dict(status=status, success=False, wait=wait)
+    if project_id is not None:
+        clean['project_id'] = project_id
+    thread = result.get('thread_id')
+    if isinstance(thread, str) and re.fullmatch('[0-9a-f]{32}', thread):
+        clean['thread_id'] = thread
+    stages = public_stages(result.get('stages'))
+    if stages is not None:
+        clean['stages'] = stages
+    return clean, valid and result.get('project_id', project_id) == project_id
 
 
 class JobStore:
@@ -130,6 +147,7 @@ class JobStore:
             """)
 
             designs.init_schema(conn)
+            grants.init_schema(conn)
 
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS
@@ -143,6 +161,9 @@ class JobStore:
             return None
 
         data = dict(row)
+        data['auto_resume'] = bool(data.get('auto_resume'))
+        if not data['auto_resume'] or not grants.valid_seconds(data.get('resume_at')):
+            data['resume_at'] = None
 
         for field in ("plan", "result"):
 
@@ -153,8 +174,11 @@ class JobStore:
         if isinstance(data['plan'], dict):
             data['plan'].pop(designs.SOURCE_KEY, None)
         result = data['result']
-        if isinstance(result, dict) and 'stages' in result:
-            stages = public_stages(result.pop('stages'))
+        if data['status'] in grants.WAITING:
+            data['result'], _ = _wait_result(data['status'], result, data['plan'], data['project_id'])
+        elif isinstance(result, dict):
+            result.pop('wait', None)
+            stages = public_stages(result.pop('stages', None))
             if stages is not None:
                 result['stages'] = stages
         return data
@@ -214,13 +238,14 @@ class JobStore:
     def get(self, job_id):
 
         with self.connect() as conn:
+            return self._get(conn, job_id)
 
-            row = conn.execute("""
-                SELECT * FROM jobs
-                WHERE id = ?
-            """, (job_id,)).fetchone()
-
-            return self.decode(row)
+    def _get(self, conn, job_id):
+        row = conn.execute("""
+            SELECT j.*, g.job_id IS NOT NULL AS auto_resume, g.resume_at
+            FROM jobs j LEFT JOIN job_resume_grants g ON g.job_id=j.id WHERE j.id=?
+        """, (job_id,)).fetchone()
+        return self.decode(row)
 
     def list(self):
 
@@ -242,23 +267,30 @@ class JobStore:
         with self.connect() as conn:
             rows = conn.execute("""
                 SELECT id, title, status, project_id, created_at, updated_at,
+                       g.job_id IS NOT NULL AS auto_resume, g.resume_at,
                        plan IS NOT NULL AS has_plan,
                        CASE WHEN status = 'failed' THEN CASE
                            WHEN error = ? THEN 'planning_deadline'
                            WHEN error = ? THEN 'planning_output_limit'
                            WHEN instr(error, '模型请求超时') > 0 THEN 'timeout'
                        END END AS failure_kind
-                FROM jobs
+                FROM jobs LEFT JOIN job_resume_grants g ON g.job_id=jobs.id
                 WHERE status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
-                   OR rowid IN (
+                   OR jobs.rowid IN (
                        SELECT rowid FROM jobs
                        ORDER BY created_at DESC, rowid DESC LIMIT 200
                    )
-                ORDER BY created_at DESC, rowid DESC
+                ORDER BY created_at DESC, jobs.rowid DESC
             """, ('Codex · ' + MESSAGES['provider_plan_timeout'],
                   'Codex · ' + MESSAGES['provider_plan_limit']))
             result = [dict(row, has_plan=bool(row['has_plan'])) for row in rows]
         for row in result:
+            if row['status'] in grants.WAITING:
+                row['auto_resume'] = bool(row['auto_resume'])
+                if not grants.valid_seconds(row['resume_at']):
+                    row['resume_at'] = None
+            else:
+                del row['auto_resume'], row['resume_at']
             if row['status'] == 'planning':
                 activity = read_activity(self.db_path, row)
                 if activity is not None:
@@ -301,7 +333,7 @@ class JobStore:
 
             if row is None:
 
-                return None
+                return self._claim_due(conn)
 
             status = {'queued': 'planning', 'design_queued': 'designing',
                       'approved': 'developing'}[row['status']]
@@ -316,11 +348,36 @@ class JobStore:
                 row["id"],
             ))
 
-            updated = conn.execute("""
-                SELECT * FROM jobs WHERE id = ?
-            """, (row["id"],)).fetchone()
+            return self._get(conn, row['id'])
 
-            return self.decode(updated)
+    def _claim_due(self, conn):
+        """Same BEGIN IMMEDIATE and single-active-job guard as explicit work."""
+        current = int(time.time())
+        row = conn.execute("""
+            SELECT j.id,j.status,j.project_id,j.result,j.updated_at,g.*
+            FROM job_resume_grants g JOIN jobs j ON j.id=g.job_id
+            WHERE j.status IN ('quota_waiting','rate_waiting') AND g.resume_at<=?
+            ORDER BY g.resume_at,j.created_at,j.id LIMIT 1
+        """, (current,)).fetchone()
+        if not row:
+            return None
+        job_id = row['id']
+        try:
+            grants.check_due(conn, row, current)
+            job = self._get(conn, job_id)
+            if not row['thread_id'] or row['thread_id'] != job['result'].get('thread_id'):
+                raise ValueError('原等待线程已改变')
+            designs.verified_design(conn, job, resuming=True)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+            grants.revoke(conn, job_id)
+            conn.execute("UPDATE jobs SET updated_at=? WHERE id=?", (now(), job_id))
+            return None
+        conn.execute("""UPDATE job_resume_grants SET attempts=attempts+1,
+                        resume_at=NULL,wait_digest=NULL WHERE job_id=?""", (job_id,))
+        conn.execute("""UPDATE jobs SET status='developing',updated_at=?,result=NULL,error=NULL
+                        WHERE id=?""", (now(), job_id))
+        # Only the claiming Worker receives this control; it is never a plan field.
+        return dict(self._get(conn, job_id), auto_thread=row['thread_id'])
 
     def save_plan(self, job_id, plan, project_id=None, *, require_review=False):
 
@@ -376,8 +433,10 @@ class JobStore:
                 UPDATE jobs SET status=?, updated_at=? WHERE id=? AND status='awaiting_approval'
             """, (target, now(), job_id)).rowcount == 1
 
-    def start(self, job_id, updated_at):
+    def start(self, job_id, updated_at, *, auto_resume=False):
         """One-use compare-and-set. Return the approved snapshot before a worker can claim it."""
+        if type(auto_resume) is not bool:
+            return None
         with self.connect() as conn:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute("""
@@ -390,17 +449,21 @@ class JobStore:
                 designs.verified_design(conn, job, starting=True)
             except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
                 return None
+            grants.authorize(conn, job_id, auto_resume)
             stamp = now()
             conn.execute("UPDATE jobs SET status='approved',updated_at=? WHERE id=?", (stamp, job_id))
-            return dict(job, status='approved', updated_at=stamp)
+            return self._get(conn, job_id)
 
     def pause(self, job_id):
         # Only approved development can be resumed. Never promote an unapproved plan.
         with self.connect() as conn:
             return conn.execute("""
-                UPDATE jobs SET status=CASE WHEN status='approved' THEN 'paused' ELSE 'pause_requested' END,
-                    updated_at=? WHERE id=? AND plan IS NOT NULL AND status IN
-                    ('approved','developing','verifying','building','testing','repairing')
+                UPDATE jobs SET status=CASE WHEN status IN ('approved','quota_waiting','rate_waiting')
+                    THEN 'paused' ELSE 'pause_requested' END,
+                    result=CASE WHEN status IN ('quota_waiting','rate_waiting') THEN NULL ELSE result END,
+                    updated_at=? WHERE id=? AND (status IN ('quota_waiting','rate_waiting')
+                    OR (plan IS NOT NULL AND status IN
+                        ('approved','developing','verifying','building','testing','repairing')))
             """, (now(), job_id)).rowcount == 1
 
     def resume(self, job_id):
@@ -410,7 +473,7 @@ class JobStore:
             if waiting >= MAX_QUEUED_JOBS:
                 return False
             if not conn.execute("""
-                SELECT 1 FROM jobs WHERE id=? AND status IN ('paused','stage_waiting')
+                SELECT 1 FROM jobs WHERE id=? AND status IN ('paused','stage_waiting','quota_waiting','rate_waiting')
             """, (job_id,)).fetchone():
                 return False
             try:
@@ -420,17 +483,19 @@ class JobStore:
                 return False
             return conn.execute("""
                 UPDATE jobs SET status='awaiting_start', error=NULL, result=NULL, updated_at=?
-                WHERE id=? AND status IN ('paused','stage_waiting') AND plan IS NOT NULL
+                WHERE id=? AND status IN ('paused','stage_waiting','quota_waiting','rate_waiting') AND plan IS NOT NULL
             """, (now(), job_id)).rowcount == 1
 
     def cancel(self, job_id):
         with self.connect() as conn:
             return conn.execute("""
-                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start','paused','stage_waiting')
+                UPDATE jobs SET status=CASE WHEN status IN ('queued','approved','awaiting_approval','design_queued',
+                    'awaiting_design','awaiting_start','paused','stage_waiting','quota_waiting','rate_waiting')
                     THEN 'cancelled' ELSE 'cancel_requested' END,
-                    result=CASE WHEN status='stage_waiting' THEN NULL ELSE result END, updated_at=?
+                    result=CASE WHEN status IN ('stage_waiting','quota_waiting','rate_waiting')
+                                THEN NULL ELSE result END, updated_at=?
                 WHERE id=? AND status IN ('queued','approved','awaiting_approval','design_queued','awaiting_design','awaiting_start','paused','stage_waiting',
-                    'planning', 'designing','developing','verifying','building','testing','repairing','pause_requested')
+                    'quota_waiting','rate_waiting','planning','designing','developing','verifying','building','testing','repairing','pause_requested')
             """, (now(), job_id)).rowcount == 1
 
     def recover_interrupted(self):
@@ -457,12 +522,18 @@ class JobStore:
     def finish(self, job_id, success, result=None, error=None):
 
         status = "completed" if success else "failed"
-        if isinstance(result, dict) and result.get('status') == 'stage_waiting':
+        if isinstance(result, dict) and result.get('status') in ('stage_waiting', *grants.WAITING):
             if success or result.get('success') is not False:
-                raise ValueError("等待阶段环境不能标记为交付成功")
-            status, error = 'stage_waiting', None
+                raise ValueError("等待中的任务不能标记为交付成功")
+            status, error = result['status'], None
 
         with self.connect() as conn:
+            if status in grants.WAITING:
+                conn.execute('BEGIN IMMEDIATE')
+                job = self._get(conn, job_id)
+                if not job:
+                    raise RuntimeError("当前任务状态不允许结束")
+                result, valid = _wait_result(status, result, job['plan'], job['project_id'])
 
             # Serialize the stage boundary with pause/cancel. Never turn a
             # planning, design or final delivery result into resumable work.
@@ -474,7 +545,8 @@ class JobStore:
                     error = CASE WHEN status IN ('cancel_requested','pause_requested') THEN NULL ELSE ? END,
                     updated_at = ?
                 WHERE id = ?
-                AND (? != 'stage_waiting' OR status IN ('pause_requested','cancel_requested')
+                AND (? NOT IN ('stage_waiting','quota_waiting','rate_waiting')
+                     OR status IN ('pause_requested','cancel_requested')
                      OR (plan IS NOT NULL AND status IN
                          ('developing','verifying','building','testing','repairing')))
                 AND status IN (
@@ -500,6 +572,12 @@ class JobStore:
             if cursor.rowcount != 1:
 
                 raise RuntimeError("当前任务状态不允许结束")
+
+            if status in grants.WAITING:
+                if valid:
+                    grants.schedule(conn, job_id, result, int(time.time()))
+                else:
+                    grants.revoke(conn, job_id)
 
     def attach_project(self, job_id, project_id):
 

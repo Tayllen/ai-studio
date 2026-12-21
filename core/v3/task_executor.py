@@ -7,9 +7,9 @@ from pathlib import Path
 from providers.model_router import ModelRouter
 from providers.failures import ProviderFailure, from_exception
 from core.v4.file_policy import SCOPES, UnsafeTemplate, is_env_template, safe_source_path
-from core.v4.run_control import StopWorkflow, boundary, generation_event
+from core.v4.run_control import StopWorkflow, boundary, generation_event, invoke_development
 from core.v3.generation import (
-    GenerationError, RETRYABLE, parse_envelope, checked_python,
+    GenerationError, RETRYABLE, parse_envelope, checked_python, public_issue,
 )
 
 from core.v3.context_manager import ContextManager
@@ -153,6 +153,15 @@ class TaskExecutor:
 
         attempt = task["attempts"] + 1
         first_attempt = attempt
+        # Only a bounded validation marker survives a suspension, never the rejected text.
+        correction = self.previous_issue
+        marker = task.get('error') or ''
+        if marker.startswith(('correction:gen:', 'hint:gen:')):
+            issue = public_issue(marker.split(':', 1)[1])
+            if issue['code'] in RETRYABLE:
+                correction = GenerationError(issue['code'], issue['line'], issue['column'])
+                if marker.startswith('correction:'):
+                    first_attempt -= 1
 
         log_path = log_dir / (
             f"{task_id}_{attempt}.jsonl"
@@ -250,12 +259,12 @@ class TaskExecutor:
                            '逐项核对边界值及叠加情况，不要照抄实现结果或放宽断言。')
 
             # A manual retry can refer to the previous safe diagnosis, never its raw reply.
-            hint = self.previous_issue.correction() if self.previous_issue else ''
+            hint = correction.correction() if correction else ''
             if self.previous_issue:
                 generation_event('manual_retry')
             while True:
                 try:
-                    response = self.router.invoke(task["role"], prompt + hint)
+                    response = invoke_development(self.router, task["role"], prompt + hint)
                 except (StopWorkflow, ProviderFailure):
                     raise
                 except Exception as exc:
@@ -276,7 +285,6 @@ class TaskExecutor:
                     if exc.code not in RETRYABLE or attempt != first_attempt:
                         raise
                     # Only response validation can get one more call. No target was written.
-                    boundary()
                     if snapshot(self.root, task['deliverables']) != before:
                         raise GenerationError('conflict') from None
                     log('生成校验未通过，限次重试', code=exc.code, line=exc.line, column=exc.column)
@@ -284,9 +292,11 @@ class TaskExecutor:
                         raise GenerationError('conflict') from None
                     attempt += 1
                     log_path = log_dir / f"{task_id}_{attempt}.jsonl"
+                    correction = exc
                     hint = exc.correction()
                     generation_event('retry_' + exc.code)
                     log('生成纠正开始', attempt=attempt)
+                    boundary()
 
             if fixes:
                 log('生成格式已规范化', fixes=fixes)
@@ -371,8 +381,13 @@ class TaskExecutor:
             return True
 
         except StopWorkflow:
-            # A request arrived while waiting for a model slot, before invoking it.
-            self.store.set_status(task_id, "pending")
+            # No successful reply exists for this attempt. The next claim reuses its
+            # number; a previously rejected response keeps its own immutable log.
+            if hasattr(self.store, 'defer_attempt'):
+                kind = 'correction:' if attempt != first_attempt else 'hint:'
+                self.store.defer_attempt(task_id, attempt, kind + correction.marker() if correction else None)
+            else:
+                self.store.set_status(task_id, "pending")
             raise
 
         except Exception as e:

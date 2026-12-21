@@ -130,6 +130,16 @@ class TaskStore(V3TaskStore):
 
             return cursor.rowcount == 1
 
+    def defer_attempt(self, task_id, attempt, marker):
+        """Release just the current unfulfilled model call, never a completed sibling."""
+        with self.session() as db:
+            changed = db.execute("""UPDATE tasks SET status='pending', attempts=attempts-1,
+                updated_at=?, result=NULL, error=? WHERE id=? AND status='running'
+                AND attempts=? AND attempts>0""",
+                (datetime.now().isoformat(), marker, task_id, attempt)).rowcount
+            if changed != 1:
+                raise RuntimeError('任务断点与当前尝试不一致，拒绝重置')
+
     def mark_blocked_tasks(self, *, deferred=()):
 
         blocked = []

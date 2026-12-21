@@ -115,7 +115,13 @@ class DevelopmentAdapter:
 
             raise PermissionError("项目目录越权")
 
-        if not root.exists():
+        # attach_project runs only after successful initialization. Never treat a
+        # missing attached workspace as a fresh job, even after manual resume.
+        attached = job['project_id'] is not None or job.get('auto_thread') is not None
+        if attached and (job['project_id'] != job_id or not root.is_dir()):
+            raise RuntimeError("继续开发缺少原项目目录")
+
+        if not attached and not root.exists():
 
             root.mkdir(mode=0o700)
 
@@ -133,7 +139,8 @@ class DevelopmentAdapter:
             if path.is_symlink():
                 raise PermissionError("非法项目子目录")
 
-            path.mkdir(exist_ok=True)
+            if not attached:
+                path.mkdir(exist_ok=True)
 
         plan_path = root / "docs/project_v3.json"
 
@@ -143,7 +150,10 @@ class DevelopmentAdapter:
 
             raise PermissionError("非法项目配置文件")
 
-        if plan_path.exists():
+        if attached and not all(p.is_file() for p in (plan_path, requirement_path, root / 'tasks.db')):
+            raise RuntimeError("继续开发缺少原项目记录")
+
+        if attached or plan_path.exists():
 
             existing = json.loads(
                 plan_path.read_text(encoding="utf-8")
@@ -159,7 +169,7 @@ class DevelopmentAdapter:
 
             self.write_json(plan_path, plan)
 
-        if requirement_path.exists():
+        if attached or requirement_path.exists():
 
             if requirement_path.read_text(
                 encoding="utf-8"
@@ -179,7 +189,7 @@ class DevelopmentAdapter:
         if review:
             reference = root / APPROVED_FILE
             if not reference.exists() and not reference.is_symlink():
-                if (root / 'tasks.db').exists():
+                if attached or (root / 'tasks.db').exists():
                     raise ValueError('工作区内已批准设计文件缺失，禁止恢复')
                 with reference.open('x', encoding='utf-8') as stream:
                     stream.write(job['approved_design'])
@@ -200,6 +210,9 @@ class DevelopmentAdapter:
             task["id"]
             for task in plan["tasks"]
         }
+
+        if attached and existing_ids != expected_ids:
+            raise RuntimeError("继续开发的任务集合已改变")
 
         if not existing_ids <= expected_ids:
 
@@ -233,7 +246,8 @@ class DevelopmentAdapter:
                 root,
                 plan,
                 job["requirement"],
-                retry_failed=True,
+                retry_failed=job.get('auto_thread') is None,
+                auto_thread=job.get('auto_thread'),
                 stage_callback=stage_callback,
                 control=control,
             )

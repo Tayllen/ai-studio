@@ -3,6 +3,7 @@ import json
 from datetime import datetime
 
 from core.v4.design_review import approved_record, digest, encode
+from dashboard.backend.services import auto_resume
 
 
 class ReviewConflict(ValueError):
@@ -207,20 +208,23 @@ def decide(store, job_id, version, sha256, *, feedback=None):
         return {'id': job_id, 'status': status}
 
 
-def verified_design(conn, job, *, starting=False):
-    """Recheck the exact input and latest preview at BOTH authorization boundaries."""
+def verified_design(conn, job, *, starting=False, resuming=False):
+    """Recheck the exact input and latest preview at each authorization boundary."""
     job_id = job['id']
     if next_status(conn, job_id) != 'awaiting_start':
         raise ReviewConflict('方案或设计未确认')
     row = conn.execute('SELECT status,plan,requirement,project_id FROM jobs WHERE id=?', (job_id,)).fetchone()
     states = ('awaiting_start',) if starting else ('developing', 'pause_requested', 'cancel_requested')
+    if resuming:
+        states = auto_resume.WAITING
     plan = json.loads(row['plan'])
     recorded = plan.pop(SOURCE_KEY, None)
     if (row['status'] not in states or row['project_id'] not in (None, job_id)
+            or (job.get('auto_thread') and row['project_id'] != job_id)
             or row['requirement'] != job['requirement'] or plan != job['plan']):
         raise ReviewConflict('执行方案已改变')
     if 'design_review' not in plan:
-        if starting and not recorded:
+        if (starting or resuming) and not recorded:
             raise ReviewConflict('方案尚未绑定')
         return None
     r = _bound(conn, job_id)
@@ -237,6 +241,11 @@ def approved_job(store, job):
     with store.connect() as conn:
         conn.execute('BEGIN')
         item = verified_design(conn, job)
+        if job.get('auto_resume'):
+            grant = conn.execute('SELECT binding,thread_id FROM job_resume_grants WHERE job_id=?', (job['id'],)).fetchone()
+            if (not grant or grant['binding'] != auto_resume.binding(conn, job['id'])
+                    or grant['thread_id'] != job.get('auto_thread')):
+                raise ReviewConflict('自动继续授权已变化')
         if item is None:
             return job
         marker, text = approved_record(item['version'], item['sha256'], item['document'])

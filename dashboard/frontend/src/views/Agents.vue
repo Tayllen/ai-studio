@@ -4,6 +4,7 @@ import { Bot, Cpu, Info } from 'lucide-vue-next'
 import { api } from '../services/api'
 import { useMonitorProjects } from '../services/monitorProjects'
 import { usePlanSummary } from '../services/planSummary'
+import { modelWaitNames } from '../utils/modelWait'
 import JobStage from '../components/JobStage.vue'
 
 type Agent = { role: string; name: string; provider?: string; model?: string }
@@ -47,6 +48,7 @@ const prototypes: Record<string, Activity> = {
   cancel_requested: { label: '正在取消设计', type: 'warning', detail: '已收到取消原型设计的请求。' }
 }
 const inactive: Record<string, string> = {
+  ...modelWaitNames,
   failed: '任务失败', cancelled: '任务已取消', interrupted: '任务已中断',
   cancel_requested: '正在取消', paused: '已暂停', stage_waiting: '等待阶段环境', pause_requested: '正在暂停',
   completed: '任务已完成', awaiting_start: '待启动开发', approved: '等待开发'

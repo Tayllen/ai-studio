@@ -119,11 +119,12 @@ def approve_job(job_id: str):
 class StartRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid')
     updated_at: str = Field(min_length=1, max_length=64)
+    auto_resume: bool = False
 
 
 @router.post("/{job_id}/start", dependencies=[Depends(require_control)])
 def start_job(job_id: str, request: StartRequest):
-    job = store.start(job_id, request.updated_at)
+    job = store.start(job_id, request.updated_at, auto_resume=request.auto_resume)
     if not job:
         raise HTTPException(409, "任务状态、方案或已确认设计已变化，请刷新后重试")
     return job
@@ -205,7 +206,8 @@ async def workflow_events(job_id: str):
             elif idle >= 15:
                 yield ': heartbeat\n\n'
                 idle = 0
-            if item['status'] in ('paused', 'stage_waiting', 'cancelled', 'failed', 'completed', 'interrupted',
+            if item['status'] in ('paused', 'stage_waiting', 'quota_waiting', 'rate_waiting',
+                                  'cancelled', 'failed', 'completed', 'interrupted',
                                   'awaiting_approval', 'awaiting_design', 'awaiting_start'):
                 return
             await asyncio.sleep(1)

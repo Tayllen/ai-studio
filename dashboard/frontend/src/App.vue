@@ -13,6 +13,7 @@ import WorkflowView from './views/Workflow.vue'
 import Agents from './views/Agents.vue'
 import Projects from './views/Projects.vue'
 import { startProjectMonitor, stageName } from './services/monitorProjects'
+import { isIdleWait, modelWaitNames } from './utils/modelWait'
 
 
 import { ref, computed, onMounted, onUnmounted } from 'vue'
@@ -99,6 +100,7 @@ const roleNames: Record<string, string> = {
 }
 
 const statusNames: Record<string, string> = {
+  ...modelWaitNames,
   stage_waiting: '等待阶段环境',
   running: '运行中',
   generated: '代码生成完成',
@@ -470,7 +472,7 @@ const memoryChart = computed(() =>
             <p>{{ agent.completed }} / {{ agent.total }} 个任务完成</p>
 
             <small>
-              {{ currentProject?.job?.status === 'stage_waiting' ? '暂无运行任务' : agent.current_tasks?.join(' / ') || '暂无运行任务' }}
+              {{ isIdleWait(currentProject?.job?.status) ? '暂无运行任务' : agent.current_tasks?.join(' / ') || '暂无运行任务' }}
             </small>
 
           </div>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
+import { computed, h, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Rocket, Plus, ClipboardList } from 'lucide-vue-next'
 import { api } from '../services/api'
@@ -8,6 +8,8 @@ import { blocksApproval, detailJson, planAcceptance } from '../utils/planAccepta
 import PlanAcceptance from '../components/PlanAcceptance.vue'
 import { executionStages } from '../utils/executionStages'
 import ExecutionStages from '../components/ExecutionStages.vue'
+import { isIdleWait, isModelWait, modelWait, modelWaitNames, modelWaitStates } from '../utils/modelWait'
+import WaitTime from '../components/WaitTime.vue'
 import { rememberSubmitted, useMonitorProjects } from '../services/monitorProjects'
 
 const emit = defineEmits<{ 'open-design': [jobId: string] }>()
@@ -21,6 +23,8 @@ const detailPanel = ref<HTMLElement | null>(null)
 const failure = computed(() => jobFailure(detail.value))
 const acceptance = computed(() => planAcceptance(detail.value))
 const stages = computed(() => executionStages(detail.value))
+const waiting = computed(() => modelWait(detail.value))
+const syncingWait = ref(false)
 const submitting = ref(false)
 const starting = ref('')
 const dialog = ref(false)
@@ -30,6 +34,7 @@ let stopped = false
 let timer: ReturnType<typeof setTimeout>
 
 const states: Record<string, string> = {
+  ...modelWaitNames,
   queued: '等待规划',
   planning: '正在规划',
   awaiting_approval: '等待审批',
@@ -65,8 +70,8 @@ const states: Record<string, string> = {
 
 const designStages = ['design_queued', 'designing', 'awaiting_design']
 const designFlow = '确认规划后，设计师将生成原型。请在「设计中心」预览并确认设计，再返回「开发任务」授权启动。'
-const mayPause = ['approved', 'developing', 'verifying', 'building', 'testing', 'repairing']
-const mayResume = ['paused', 'stage_waiting']
+const mayPause = [...modelWaitStates, 'approved', 'developing', 'verifying', 'building', 'testing', 'repairing']
+const mayResume = [...modelWaitStates, 'paused', 'stage_waiting']
 const mayCancel = [...mayPause, ...mayResume, ...designStages, 'awaiting_start', 'queued', 'planning', 'awaiting_approval', 'pause_requested']
 const settled = [...mayResume, 'completed', 'cancelled', 'interrupted', 'failed', 'awaiting_approval', 'awaiting_design', 'awaiting_start']
 const workflow = ref<any>(null)
@@ -75,11 +80,15 @@ let stream: EventSource | undefined
 let selected = ''
 let selectionVersion = 0
 let queueRevision = 0
+let detailRead = 0
+let workflowRead = 0
+let cancelStartPrompt: (() => void) | undefined
 
 // Keep the queue browsable without implicitly fetching a requirement or
 // starting an event stream just because the global project changed.
 watch(activeId, () => {
   ++selectionVersion
+  cancelStartPrompt?.()
   closeStream()
   selected = ''
   streamState.value = ''
@@ -125,8 +134,10 @@ async function monitor(job: any) {
   if (settled.includes(job.status) || !window.EventSource) {
     closeStream()
     streamState.value = settled.includes(job.status) ? '最近记录' : '轮询更新'
+    const read = ++workflowRead
     const data = await api(route + '/workflow')
-    if (!stopped && version === selectionVersion && selected === id && !stream) workflow.value = data.workflow
+    if (!stopped && version === selectionVersion && selected === id && !stream && read === workflowRead &&
+        (!data.status || data.status === job.status)) workflow.value = data.workflow
     return
   }
   if (stream) return
@@ -137,13 +148,23 @@ async function monitor(job: any) {
     if (stream !== current || selected !== id) return
     const data = JSON.parse(event.data)
     workflow.value = data.workflow
-    if (detail.value?.id === id) detail.value.status = data.status
+    // SSE contains status and workflow only. Never carry a prior grant,
+    // attempt time or provider diagnostics across the waiting boundary.
+    if (detail.value?.id === id) {
+      detail.value.status = data.status
+      if (isModelWait(data.status)) {
+        syncingWait.value = true
+        detail.value.result = null
+        delete detail.value.auto_resume
+        delete detail.value.resume_at
+      }
+    }
     const row = jobs.value.find(x => x.id === id)
     if (row) row.status = data.status
     streamState.value = '实时更新'
     if (settled.includes(data.status)) {
       // A pre-boundary poll must not restore a running job and reopen SSE.
-      if (data.status === 'stage_waiting') ++queueRevision
+      if (isIdleWait(data.status)) ++queueRevision
       closeStream()
       streamState.value = '最近记录'
     }
@@ -156,6 +177,38 @@ async function monitor(job: any) {
   }
 }
 
+// A list, a clicked detail and the periodic detail can all be in flight.
+// Request order guards same-version races; timestamps guard old snapshots.
+function older(next: any, previous: any) {
+  const a = next?.updated_at, b = previous?.updated_at
+  if (a === b || typeof a !== 'string' || typeof b !== 'string') return false
+  const incoming = Date.parse(a), current = Date.parse(b)
+  if (incoming !== current) return incoming < current
+  // Python ISO revisions can differ only below JS Date's millisecond precision.
+  const fraction = (iso: string) => (iso.match(/\.(\d{1,6})(?:Z|[+-]\d\d:\d\d)?$/)?.[1] ?? '').padEnd(6, '0')
+  return fraction(a) < fraction(b)
+}
+
+async function readDetail(id: string, scroll = false) {
+  const read = ++detailRead, version = selectionVersion, revision = queueRevision
+  const data = await api('/api/jobs/' + id)
+  if (stopped || version !== selectionVersion || revision !== queueRevision || read !== detailRead || selected !== id) return
+  if (data.id !== id) throw new Error('Job mismatch')
+  const row = jobs.value.find(item => item.id === id)
+  if (older(data, row) || older(data, detail.value)) return
+  if (row && (isModelWait(row.status) || isModelWait(data.status))) {
+    row.status = data.status
+    row.updated_at = data.updated_at
+  }
+  syncingWait.value = false
+  detail.value = data
+  // Only a deliberate click may move the viewport; polling must not jump.
+  if (scroll && (failure.value || waiting.value)) void nextTick(() => {
+    if (!stopped && version === selectionVersion && read === detailRead) detailPanel.value?.scrollIntoView({ block: 'start' })
+  })
+  await monitor(data)
+}
+
 async function refresh() {
   const generation = selectionVersion
   const revision = queueRevision
@@ -165,19 +218,22 @@ async function refresh() {
 
     if (stopped || generation !== selectionVersion || revision !== queueRevision) return
     const current = active.value?.job
-    jobs.value = current && !data.jobs.some((row: any) => row.id === current.id)
+    const previous = new Map(jobs.value.map(row => [row.id, row]))
+    const rows = current && !data.jobs.some((row: any) => row.id === current.id)
       ? [current, ...data.jobs] : data.jobs
+    jobs.value = rows.map((row: any) => older(row, previous.get(row.id)) ? previous.get(row.id) : row)
 
     if (selected) {
-      const version = selectionVersion
-      const data = await api('/api/jobs/' + selected)
-      if (!stopped && version === selectionVersion && revision === queueRevision && data.id === selected) {
-        detail.value = data
-        await monitor(data)
+      const row = jobs.value.find(item => item.id === selected)
+      if (row && detail.value && (waiting.value || isModelWait(row.status)) &&
+          (row.status !== detail.value.status || row.updated_at !== detail.value.updated_at)) {
+        closeStream()
+        workflow.value = detail.value = null
       }
+      await readDetail(selected)
     }
 
-    error.value = ''
+    if (!stopped && generation === selectionVersion && revision === queueRevision) error.value = ''
 
   } catch {
 
@@ -210,15 +266,21 @@ async function post(path: string, body?: unknown) {
 }
 
 function applyUpdate(updated: any) {
+  const index = jobs.value.findIndex(row => row.id === updated.id)
+  if (older(updated, jobs.value[index]) || (detail.value?.id === updated.id && older(updated, detail.value))) return false
   ++queueRevision // Ignore older list/detail reads still in flight.
-  if (detail.value?.id === updated.id) {
-    ++selectionVersion
+  if (selected === updated.id || detail.value?.id === updated.id) {
+    const version = ++selectionVersion
+    if (waiting.value || isModelWait(updated.status)) workflow.value = null
+    syncingWait.value = false
     detail.value = updated
     closeStream()
-    void monitor(updated).catch(() => { streamState.value = '等待刷新' })
+    void monitor(updated).catch(() => {
+      if (!stopped && version === selectionVersion) streamState.value = '等待刷新'
+    })
   }
-  const index = jobs.value.findIndex(row => row.id === updated.id)
   if (index >= 0) jobs.value[index] = updated
+  return true
 }
 
 // The sole credential-bearing request in the project flow. Bind the prompt to
@@ -229,27 +291,42 @@ async function startDevelopment(job: any) {
       !/^job_[0-9a-f]{16}$/.test(id) || !updated_at) return
   const version = selectionVersion
   starting.value = id
+  // Prompt-local consent: never initialized from job data or persisted.
+  const autoResume = ref(false)
+  let dismiss: (() => void) | undefined
+  cancelStartPrompt = () => { autoResume.value = false; dismiss?.() }
   try {
     let key: string
     try {
       const result = await ElMessageBox.prompt(
-        `项目：${title}（${id}）。启动后将进入开发队列，可能调用模型。请输入本次启动的操作密钥。`,
-        '授权启动开发', {
+        ({ cancel }) => {
+          dismiss = cancel
+          return h('div', { class: 'start-authorization' }, [
+            h('p', `项目：${title}（${id}）。启动后将进入开发队列，可能调用模型。请输入本次启动的操作密钥。`),
+            h('label', [
+              h('input', { type: 'checkbox', checked: autoResume.value,
+                onChange: (e: Event) => { autoResume.value = (e.target as HTMLInputElement).checked === true } }),
+              '仅本次启动：遇到额度不足或限流时，自动从断点恢复'
+            ]),
+            h('small', '自动恢复会重发未完成的请求，可能消耗额度。本次最多自动尝试 3 次。恢复时间未知时，服务端会逐步延长间隔。等待期间可点击「暂停」撤销授权。')
+          ])
+        }, '授权启动开发', {
           inputType: 'password', inputValue: '', confirmButtonText: '启动开发', cancelButtonText: '取消',
           inputValidator: (v: string) => !!v?.trim() || '请输入操作密钥'
         })
       key = result.value.trim()
-    } catch { return }
+    } catch { return } finally { cancelStartPrompt = undefined }
     if (!key || stopped || version !== selectionVersion) return
     const row = jobs.value.find(item => item.id === id)
-    if (row?.status !== 'awaiting_start' || row.updated_at !== updated_at) {
+    if (row?.status !== 'awaiting_start' || row.updated_at !== updated_at ||
+        (detail.value?.id === id && (detail.value.status !== 'awaiting_start' || detail.value.updated_at !== updated_at))) {
       ElMessage.warning('任务已更新，请重新核对后启动')
       return
     }
     const response = await fetch(`/api/jobs/${id}/start`, {
       method: 'POST', cache: 'no-store', redirect: 'error', credentials: 'omit',
       headers: { 'Content-Type': 'application/json', 'X-AI-Studio-Key': key },
-      body: JSON.stringify({ updated_at }), signal: AbortSignal.timeout(15000)
+      body: JSON.stringify(autoResume.value ? { updated_at, auto_resume: true } : { updated_at }), signal: AbortSignal.timeout(15000)
     })
     if (stopped || version !== selectionVersion) return
     if (!response.ok) {
@@ -259,11 +336,11 @@ async function startDevelopment(job: any) {
     }
     const updated = await response.json()
     if (stopped || version !== selectionVersion || updated.id !== id) return
-    applyUpdate(updated)
-    ElMessage.success('启动授权已提交，请以任务状态为准')
+    if (applyUpdate(updated)) ElMessage.success('启动授权已提交，请以任务状态为准')
   } catch {
     if (!stopped && version === selectionVersion) ElMessage.error('启动结果暂时未知，请先刷新查看任务状态')
   } finally {
+    autoResume.value = false
     starting.value = ''
   }
 }
@@ -317,15 +394,7 @@ async function openDetail(row: any) {
   selected = row.id
   const version = ++selectionVersion
   try {
-    const data = await api('/api/jobs/' + row.id)
-    if (version !== selectionVersion || stopped) return
-    if (data.id !== row.id) throw new Error('Job mismatch')
-    detail.value = data
-    // Only a deliberate click may move the viewport; polling must not jump.
-    if (failure.value) void nextTick(() => {
-      if (!stopped && version === selectionVersion && failure.value) detailPanel.value?.scrollIntoView({ block: 'start' })
-    })
-    await monitor(data)
+    await readDetail(row.id, true)
 
   } catch {
 
@@ -364,9 +433,9 @@ const confirmations = {
 async function action(job: any, name: 'approve' | keyof typeof confirmations) {
   if (stopped || (name !== 'approve' && !Object.hasOwn(confirmations, name))) return
   if ((designStages.includes(job.status) || job.status === 'awaiting_start') && name !== 'cancel') return
-  const waiting = job.status === 'stage_waiting'
-  const updatedAt = job.updated_at
-  if (waiting && name !== 'resume' && name !== 'cancel') return
+  const { status, updated_at: updatedAt } = job
+  const idle = isIdleWait(status)
+  if (idle && name !== 'resume' && name !== 'cancel' && !(isModelWait(status) && name === 'pause')) return
 
   const version = selectionVersion
   let candidate = job
@@ -394,7 +463,9 @@ async function action(job: any, name: 'approve' | keyof typeof confirmations) {
     await ElMessageBox.confirm(
       name === 'approve'
         ? (needsDesignReview(candidate.plan) ? `确认此规划？${designFlow}` : '确认此规划？确认后进入「待启动开发」，不会自动开工。')
-        : confirmations[name],
+        : isModelWait(status) && name === 'pause'
+          ? '暂停将撤销本次自动恢复授权，保留已完成的任务。以后需手动继续并重新授权启动。确认暂停？'
+          : confirmations[name],
       '操作确认', { confirmButtonText: '确认', cancelButtonText: '取消' }
     )
 
@@ -407,14 +478,21 @@ async function action(job: any, name: 'approve' | keyof typeof confirmations) {
     if (stopped || version !== selectionVersion) return
     if (name === 'approve' && !checkApproval(candidate)) return
     const latest = jobs.value.find(item => item.id === job.id)
-    if (waiting !== (latest?.status === 'stage_waiting') || (waiting && latest?.updated_at !== updatedAt)) {
+    const current = detail.value?.id === job.id ? detail.value : null
+    if ((idle && !latest) || [latest, current].some(item => item && (idle || isIdleWait(item.status)) &&
+        (item.status !== status || item.updated_at !== updatedAt))) {
       ElMessage.warning('任务状态已更新，请重新查看任务详情')
       return
     }
     const updated = await post(`/api/jobs/${encodeURIComponent(job.id)}/${name}`)
     if (!updated || stopped || version !== selectionVersion || updated.id !== job.id) return
-    applyUpdate(updated)
-    ElMessage.success(updated.status === 'awaiting_start' ? '待启动开发，请核对后单独授权启动' : '操作成功')
+    if (name === 'resume' && updated.status !== 'awaiting_start') {
+      ElMessage.warning('未确认进入待启动开发，请刷新后核对任务状态')
+      return
+    }
+    if (applyUpdate(updated)) {
+      ElMessage.success(updated.status === 'awaiting_start' ? '待启动开发，请核对后单独授权启动' : '操作成功')
+    }
 
   } catch {
 
@@ -427,6 +505,7 @@ onMounted(refresh)
 
 onUnmounted(() => {
   stopped = true
+  cancelStartPrompt?.()
   clearTimeout(timer)
   closeStream()
 })
@@ -594,6 +673,32 @@ onUnmounted(() => {
         </div>
         <p v-else data-testid="failure-reason">{{ failure.message }}</p>
       </section>
+      <section v-else-if="waiting" class="model-wait" aria-label="模型等待详情" data-testid="model-wait">
+        <header>
+          <h4>{{ waiting.label }}</h4>
+          <template v-if="!syncingWait">
+            <span>渠道：{{ waiting.provider }}</span>
+            <code v-if="waiting.task">任务 {{ waiting.task }}</code>
+          </template>
+        </header>
+        <p>已保留开发进度，当前未交付。参考时间仅供估算，届时请核对实际状态。</p>
+        <p v-if="syncingWait">正在同步等待记录，请以最新详情为准。</p>
+        <template v-else>
+          <WaitTime :at="waiting.retryAt" :label="waiting.reference + '（参考）'" />
+          <template v-if="waiting.auto === true">
+            <WaitTime :at="waiting.resumeAt" label="已授权自动尝试" attempt />
+            <p>{{ waiting.resumeAt === null ? '尚无有效的自动尝试时间，请等待服务端更新。' : '到时由服务端尝试从断点恢复，不保证成功。' }}点击「暂停」可撤销自动恢复授权。</p>
+          </template>
+          <p v-else-if="waiting.auto === false">未授权自动恢复，需手动继续。</p>
+          <p v-else>自动恢复授权状态待核对，请刷新后确认。</p>
+        </template>
+        <p>手动「继续」只会返回「待启动开发」，仍需单独授权启动。</p>
+        <div class="wait-actions">
+          <el-button size="small" @click="action(detail, 'pause')">暂停</el-button>
+          <el-button size="small" type="primary" @click="action(detail, 'resume')">继续</el-button>
+          <el-button size="small" type="danger" plain @click="action(detail, 'cancel')">取消</el-button>
+        </div>
+      </section>
       <div v-else-if="detail.status === 'awaiting_start'" class="design-review">
         <el-alert title="待启动开发" type="warning" :closable="false"
           :description="needsDesignReview(detail.plan) ? '规划与设计已确认。授权启动后才会执行开发任务。' : '规划已确认。授权启动后才会执行开发任务。'" />
@@ -623,7 +728,7 @@ onUnmounted(() => {
         </div>
         <el-progress :percentage="Math.floor(100 * workflow.completed / Math.max(1,workflow.total))" />
         <p class="thread">Thread · {{ workflow.thread }}</p>
-        <template v-if="!failure?.integrity">
+        <template v-if="!failure?.integrity && !waiting">
           <el-alert v-if="workflow.status === 'generation_failed' && !failure && !stages?.waiting" type="error" :closable="false"
             title="代码生成失败，本轮尚未执行构建和测试。重试会重新校验已完成文件。" />
           <p v-for="(reason, i) in nodeIssues(workflow)" :key="i" class="red">{{ reason }}</p>
@@ -634,7 +739,7 @@ onUnmounted(() => {
           <el-table-column label="任务状态" min-width="115">
             <template #default="{ row }">
               <el-tag :type="row.status === 'failed' ? 'danger' : row.status === 'completed' ? 'success' : 'info'">
-                {{ stages?.waiting && row.status === 'running' ? states.stage_waiting : states[row.status] || row.status }}
+                {{ isIdleWait(detail.status) && row.status === 'running' ? states[detail.status] : states[row.status] || row.status }}
               </el-tag>
             </template>
           </el-table-column>
@@ -675,7 +780,7 @@ onUnmounted(() => {
         : '尚未生成开发方案' }}</pre>
 
       <!-- The bounded failure panel replaces the raw diagnostic payload. -->
-      <template v-if="!failure && !stages?.waiting && detail.result && detail.result.status !== 'integrity_failed'">
+      <template v-if="!failure && !waiting && !stages?.waiting && detail.result && detail.result.status !== 'integrity_failed'">
 
         <h3>执行结果</h3>
 
@@ -765,6 +870,20 @@ onUnmounted(() => {
 }
 
 .job-detail { overflow-wrap:anywhere; scroll-margin-top:16px; }
+.model-wait { margin:16px 0; padding:14px 16px; border:1px solid #605036; border-radius:10px; background:#1e1d1c;
+  color:#e5eaf4; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }
+.model-wait header, .wait-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; }
+.model-wait h4 { margin:0; font-size:15px; color:#ffd28a; }
+.model-wait p { font-size:13px; margin:6px 0 0; color:#bac9dc; }
+.wait-actions { margin-top:12px; }
+.wait-actions .el-button + .el-button { margin-left:0; }
+/* MessageBox is mounted on body, outside this component's scoped DOM. */
+:global(.start-authorization) { overflow-wrap:anywhere; line-height:1.55; }
+:global(.start-authorization p) { margin:0; }
+:global(.start-authorization label) { display:flex; align-items:baseline; gap:7px; margin:12px 0 4px; cursor:pointer;
+  font-weight:600; color:var(--el-text-color-primary); }
+:global(.start-authorization input) { flex:none; margin:0; accent-color:var(--el-color-primary); }
+:global(.start-authorization small) { display:block; font-size:12px; color:var(--el-text-color-regular); }
 .failure-panel { padding:16px; margin:16px 0 22px; border:1px solid #773b4a; border-left:4px solid #fb8392;
   border-radius:10px; background:#251922; line-height:1.6; }
 .failure-panel h3 { margin:0; font-size:16px; color:#ffb3bb; }

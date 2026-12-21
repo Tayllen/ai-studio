@@ -17,7 +17,7 @@ from providers.failures import ProviderFailure
 from core.v4.quality_gate import QualityGate
 
 from core.v4.repair_transaction import RepairTransaction
-from core.v4.run_control import StopWorkflow, boundary, current_thread_id
+from core.v4.run_control import StopWorkflow, boundary, current_run, current_thread_id, invoke_development
 from core.v4 import repair_routing as routing
 from core.v4.requirement_gate import REQUIREMENT
 from core.v4.diagnostics_engine import DiagnosticsEngine
@@ -331,6 +331,7 @@ class RepairEngine:
         root = Path(project_path).resolve()
         history = []
         fingerprints = set()
+        run = current_run()
         workspace = WorkspaceManager()
         expected = workspace.hashes(root)
         repaired = {}
@@ -421,10 +422,21 @@ class RepairEngine:
                 try:
                     check_source()
                     boundary("repairing", f"repair:{attempt}")
-                    if self.router is None:
-                        self.router = LimitedModelRouter()
                     attempts = attempt
-                    response = self.router.invoke(route['role'], prompt)
+                    # Rollback must restore the verified baseline during a wait. Reapply
+                    # validated edits only after re-deriving the same inputs and owner.
+                    key = hashlib.sha256(json.dumps([route['role'], expected, prompt], sort_keys=True).encode()).hexdigest()
+                    replay = run is not None and attempt <= len(run.repair_steps)
+                    if replay:
+                        saved_key, edits = run.repair_steps[attempt - 1]
+                        if saved_key != key:
+                            raise ValueError('修复输入已变化，禁止自动重放')
+                        response = json.dumps({'files': edits})
+                        run.event('repair:' + str(attempt), 'revalidate')
+                    else:
+                        if self.router is None:
+                            self.router = LimitedModelRouter()
+                        response = invoke_development(self.router, route['role'], prompt)
                     boundary()
                     changes = self.parse_changes(root, response, allowed)
                     fingerprint = hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()
@@ -459,6 +471,9 @@ class RepairEngine:
                         check_source()
                         transaction.commit()
                         return result
+                    if run and not replay and attempt < MAX_REPAIR_ATTEMPTS:
+                        edits = [dict(path=path, content=text) for path, text in changes.items()]
+                        run.repair_steps.append((key, edits))
                     route = routing.handoff('stopped')
                 except StopWorkflow:
                     raise

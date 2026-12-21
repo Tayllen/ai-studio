@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { chromium } from 'playwright-core'
 import { build } from 'vite'
 import { origin, reply } from './fixtures.mjs'
@@ -69,9 +70,9 @@ async function pick(p, pattern, select = true) {
 
 test('Job ID in Projects, Agent center and Workflow before and after the workspace', {timeout:100000}, async t => {
   const errors = [], posts = [], detailCalls = [], planCalls = []
-  const base = fileURLToPath(new URL('../../test-results/', import.meta.url))
+  const base = process.env.AI_STUDIO_UI_RESULTS || fileURLToPath(new URL('../../test-results/', import.meta.url))
   await mkdir(base, {recursive:true, mode:0o700})
-  const dir = await mkdtemp(base + 'monitor-')
+  const dir = await mkdtemp(join(base, 'monitor-'))
   t.diagnostic(`Evidence: ${dir}`)
   const files = await monitorAssets(dir)
   const browser = await chromium.launch({headless:true, chromiumSandbox:true, timeout:15000})
@@ -490,6 +491,26 @@ test('Job ID in Projects, Agent center and Workflow before and after the workspa
     assert.equal(await projectRow(id).locator('[data-count=running]').innerText(),'0')
     assert.equal(await projectRow(id).locator('[data-count=completed]').innerText(),'2')
     assert.doesNotMatch(await projectRow(id).innerText(),/运行中|stage_waiting/)
+    for (const [status,label,auto] of [['quota_waiting','等待额度重置',true],['rate_waiting','等待限流解除',false]]) {
+      await update(status,{auto_resume:auto,resume_at:Math.floor(Date.now()/1000)+120})
+      await stage(page,label)
+      await page.getByTestId('project-detail').getByText(label,{exact:true}).waitFor()
+      assert.equal(await projectRow(id).locator('[data-count=running]').innerText(),'0')
+      assert.equal(await projectRow(id).locator('[data-count=completed]').innerText(),'2')
+      assert.doesNotMatch(await projectRow(id).innerText(),/运行中|quota_waiting|rate_waiting/)
+      assert.equal(await page.getByTestId('resume-at').count(),auto ? 1 : 0)
+      if (auto) assert.match(await page.getByTestId('resume-at').innerText(),/已授权自动尝试[\s\S]*还剩/)
+      await nav(page,'Agent 中心'); await stage(page,label); await statusIs('backend',label)
+      await statusIs('manager','已完成'); await statusIs('designer','已完成')
+      assert.equal(await card('backend').locator('[data-count=completed]').innerText(),'1')
+      assert.doesNotMatch(await card('backend').innerText(),/运行中|当前任务|任务失败/)
+      await nav(page,'工作流'); await stage(page,label); await checkSaved('completed','workspace')
+      assert.equal(await taskNode('T-1').getAttribute('data-status'),status)
+      assert.equal(await taskNode('T-2').getAttribute('data-status'),'completed')
+      assert((await page.locator('.workflow-overview').innerText()).includes(label))
+      assert.equal(await page.locator('.vue-flow__edge.animated').count(),0)
+      await nav(page,'项目管理'); await stage(page,label)
+    }
     await nav(page,'Agent 中心')
     await update('awaiting_start'); await statusIs('backend','待启动开发')
     assert.equal(await card('backend').locator('[data-count=completed]').innerText(),'1')

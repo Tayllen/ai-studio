@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { api } from './api'
+import { isIdleWait, isModelWait, modelWaitNames, unixSecond } from '../utils/modelWait'
 
 export interface MonitorJob {
   id: string
@@ -10,6 +11,8 @@ export interface MonitorJob {
   updated_at: string
   failure_kind?: string | null
   has_plan?: boolean
+  auto_resume?: boolean
+  resume_at?: number | null
   planning_call?: {
     provider: 'codex'
     model: string
@@ -41,6 +44,7 @@ export interface MonitorProject extends Workspace {
 }
 
 const stages: Record<string, string> = {
+  ...modelWaitNames,
   queued: '排队中', planning: '规划中', awaiting_approval: '待审批',
   design_queued: '设计排队中', designing: '设计中', awaiting_design: '待确认原型',
   awaiting_start: '待启动开发', approved: '等待开发', developing: '开发中', building: '构建中', testing: '测试中',
@@ -72,6 +76,10 @@ function summary(job: MonitorJob): MonitorJob {
     throw new Error('Invalid job summary')
   }
   const row: MonitorJob = { id, title, status, project_id, created_at, updated_at, failure_kind, has_plan }
+  if (isModelWait(status) && typeof job.auto_resume === 'boolean') {
+    row.auto_resume = job.auto_resume
+    row.resume_at = job.auto_resume ? unixSecond(job.resume_at) : null
+  }
   const call = job.planning_call
   if (status !== 'planning' || !call) return row
   const { provider, model, elapsed_s, timeout_s, last_event_age_s, phase, events } = call
@@ -96,7 +104,7 @@ export function mergeProjects(jobs: MonitorJob[], folders: Workspace[]): Monitor
     rows.set(job.id, {
       ...folder, id: job.id, job, ready: !!folder, agents: folder?.agents ?? {},
       // The last workspace scan may still have running rows at a stage boundary.
-      ...(folder && job.status === 'stage_waiting' ? {
+      ...(folder && isIdleWait(job.status) ? {
         running: 0, status: folder.status === 'running' ? job.status : folder.status
       } : {}),
       label: `${job.title} · ${stageName(job)} · ${job.id}`

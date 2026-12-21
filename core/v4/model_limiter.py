@@ -5,7 +5,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from core.v4.run_control import StopWorkflow, boundary, model_start
+from core.v4.run_control import StopWorkflow, boundary, model_start, register_wait
 from core.v4.system_config import load_config
 from providers.failures import ProviderFailure
 from providers.planning_process import PlanningCancelled
@@ -106,6 +106,7 @@ class ModelPool:
             outcome = None
             raise
         except ProviderFailure as exc:
+            register_wait(exc)
             # A 429 classified as exhausted quota is not a transient rate signal.
             if exc.code == 'provider_rate':
                 rate = exc

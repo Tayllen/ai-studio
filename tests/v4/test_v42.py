@@ -265,6 +265,9 @@ root, action, plan = Path(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
 def generate(role, prompt):
     if role=='backend' and action=='pause':
         assert request_cli(root, 'pause')
+    if role=='tester' and action=='quota':
+        from providers.failures import ProviderFailure
+        raise ProviderFailure('provider_quota', 'codex', 429)
     if role=='tester' and action=='crash':
         os._exit(37)  # This disposable child only, after task 1 committed.
     path=next(t for t in plan['tasks'] if t['role']==role)['deliverables'][0]
@@ -296,6 +299,20 @@ with patch.object(wf.StorageManager,'check_ready'),patch.object(wf,'preflight',r
         last = self.subprocess_run('resume')
         self.assertEqual(first['thread_id'], last['thread_id'])
         self.assertTrue(last['success'])
+        self.assertEqual([t['attempts'] for t in store.get_tasks()], [1, 1])
+
+    def test_quota_checkpoint_survives_process_exit_and_no_cli_auto_start(self):
+        store = self.prepare()
+        first = self.subprocess_run('quota')
+        self.assertEqual(first['status'], 'quota_waiting')
+        self.assertEqual(first['wait']['task_id'], 'qa')
+        self.assertEqual([t['attempts'] for t in store.get_tasks()], [1, 0])
+        previous = store.get_tasks()[0]
+        self.assertEqual(snapshot(self.root)['wait'], first['wait'])
+        resumed = self.subprocess_run('resume')
+        self.assertEqual(resumed['thread_id'], first['thread_id'])
+        self.assertTrue(resumed['success'])
+        self.assertEqual(previous, store.get_tasks()[0])
         self.assertEqual([t['attempts'] for t in store.get_tasks()], [1, 1])
 
     def test_abrupt_child_exit_reconciles_tasks_not_positional_futures(self):

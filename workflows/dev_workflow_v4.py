@@ -48,6 +48,8 @@ def _dispatch(store, plan, requirement, router, limit, journal, retry_hints, sco
     done = {t['id'] for t in rows if t['status'] == 'completed'}
     by_id = {t['id']: t for t in rows}
     pending = {key: t for key, t in by_id.items() if t['status'] == 'pending' and (scope is None or key in scope)}
+    # Probe with the interrupted request itself. Do not fan out speculative retries.
+    probe = journal.resume_task if journal and journal.resume_task in pending else None
     inflight, ready_at = {}, {}
     request = None
 
@@ -85,6 +87,8 @@ def _dispatch(store, plan, requirement, router, limit, journal, retry_hints, sco
         request = request or (journal.signal() if journal else None)
         if not request:
             for name, current in list(pending.items()):
+                if probe and name != probe:
+                    continue
                 if not done.issuperset(current['dependencies']):
                     continue
                 ready_at.setdefault(name, monotonic_ns())
@@ -101,12 +105,16 @@ def _dispatch(store, plan, requirement, router, limit, journal, retry_hints, sco
             name = inflight.pop(future)
             if future.result():
                 done.add(name)
+                if name == probe:
+                    probe = None
+            elif name == probe:
+                return journal.signal() or 'summarize'
     return request or (journal.signal() if journal else None) or 'summarize'
 
 
 def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                max_workers=MAX_WORKERS, stage_callback=None, retry_failed=False,
-               accept_existing=False, new_release=False, control=None):
+               accept_existing=False, new_release=False, control=None, auto_thread=None):
     if type(max_workers) is not int or not 1 <= max_workers <= MAX_WORKERS:
         raise ValueError('非法并发数量')
     from core.v4.acceptance_planning import validate_review
@@ -149,9 +157,14 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                     'acceptance': readiness, 'routing': route}
         saver = ProjectSaver(store)
         journal = RunJournal(store, plan, requirement, control, reviewed=reviewed,
-                             new_release=new_release, accept_existing=accept_existing)
+                             new_release=new_release, accept_existing=accept_existing, auto_thread=auto_thread)
+        if journal.auto_blockers:
+            if not split or not set(journal.auto_blockers) <= stages.TERMINAL:
+                raise RuntimeError('无法复核自动续跑的原终端范围')
+            split['blockers'] = sorted(set(split['blockers']) | set(journal.auto_blockers))
+            deferred.update(stages.restrict(plan, split))
         store.recover_interrupted()
-        if retry_failed:
+        if retry_failed and auto_thread is None:
             # Validated completed nodes keep their hashes and attempt counts. Only reset
             # failed/blocked tasks; dependent tasks still require a successful parent.
             for task in tasks:
@@ -265,7 +278,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
 
     def hold(state: ProjectState):
         # A separate node means interrupt replay cannot re-run generator side effects.
-        if interrupt({'kind': 'pause', 'thread_id': journal.thread}) != 'resume':
+        kind = journal.model_wait['reason'] + '_waiting' if journal.model_wait else 'pause'
+        if interrupt({'kind': kind, 'thread_id': journal.thread}) != 'resume':
             raise RuntimeError('非法恢复指令')
         return {'route': 'dispatch'}
 
@@ -296,6 +310,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
                 previous = app.get_state(config)
                 if previous.interrupts:
                     start = Command(resume='resume')
+                elif auto_thread is not None:
+                    raise RuntimeError('缺少原等待断点，禁止自动继续')
                 elif previous.next in (('summarize',), ('verify',)) and all(
                         t['status'] == 'completed' for t in store.get_tasks()):
                     start = None
@@ -304,6 +320,17 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
         output = app.invoke(start, config=config, **({'durability': 'sync'} if journal else {}))
         if output.get('__interrupt__'):
             report = {'success': False, 'status': 'paused'}
+            if journal.model_wait and not journal.user_request():
+                # In-flight siblings may still commit. A genuine concurrent failure
+                # must never become eligible for an automatic retry.
+                current = _checked_tasks(store, plan)
+                conflict = check_outputs(store, current, approved=reviewed)
+                if conflict:
+                    report = conflict
+                elif any(t['status'] not in ('pending', 'completed') for t in current):
+                    report['status'] = 'generation_failed'
+                else:
+                    report.update(status=journal.model_wait['reason'] + '_waiting', wait=journal.model_wait)
         if not report:
             raise RuntimeError('工作流结束但缺少本轮验收结果')
     except BaseException:
@@ -311,8 +338,8 @@ def _run_graph(project_path, store, plan, requirement, *, deliver, router=None,
             journal.finish('interrupted')
         raise
     if journal:
-        status = journal.finish(report['status'])
-        if status == 'cancelled':
+        status = journal.finish(report['status'], blockers=split['blockers'] if split else ())
+        if status in ('cancelled', 'paused'):
             report = {'success': False, 'status': status}
         if split and 'stages' not in report and status not in ('cancelled', 'paused'):
             report['stages'] = stages.summary(split, store.get_tasks())
@@ -327,8 +354,8 @@ def run_workflow(project_path, store, plan, requirement, router=None, *, max_wor
 
 
 def run_project(root, plan, requirement, *, retry_failed=False, stage_callback=None,
-                accept_existing=False, new_release=False, control=None):
+                accept_existing=False, new_release=False, control=None, auto_thread=None):
     """CLI and Worker call after approval while holding the project execution lock."""
     return _run_graph(root, TaskStore(root), plan, requirement, deliver=True,
                       retry_failed=retry_failed, stage_callback=stage_callback, control=control,
-                      accept_existing=accept_existing, new_release=new_release)
+                      accept_existing=accept_existing, new_release=new_release, auto_thread=auto_thread)

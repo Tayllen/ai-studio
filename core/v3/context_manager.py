@@ -75,7 +75,9 @@ class ContextManager:
         sections.append(
             "当前任务：\n"
             + json.dumps(
-                {k: v for k, v in task.items() if k not in ('error', 'result')},
+                # Execution telemetry must not change a resumed request or reveal previous errors.
+                {k: v for k, v in task.items() if k not in (
+                    'error', 'result', 'status', 'attempts', 'created_at', 'updated_at')},
                 ensure_ascii=False,
                 indent=2
             )

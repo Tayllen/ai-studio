@@ -1,6 +1,7 @@
 import { planningFailure, stageName, type MonitorJob } from '../services/monitorProjects'
 import type { DesignStage, PlanSummary } from '../services/planSummary'
 import type { Task } from './workflow'
+import { isIdleWait } from './modelWait'
 
 export interface PhaseNode {
   id: string
@@ -82,7 +83,7 @@ export function mergedTasks(status: string | undefined, summary: PlanSummary | n
   result.push(...remaining.values())
   if (!status) return result
   const inactive = ['failed', 'interrupted', 'cancelled', 'completed'].includes(status)
-  if (!inactive && !['awaiting_start', 'approved', 'paused', 'stage_waiting', 'pause_requested', 'cancel_requested'].includes(status)) return result
+  if (!inactive && !isIdleWait(status) && !['awaiting_start', 'approved', 'paused', 'pause_requested', 'cancel_requested'].includes(status)) return result
   return result.map(task => task.status === 'running'
     ? { ...task, status: inactive ? 'stopped' : status, elapsed_ms: undefined, wait_ms: undefined }
     : task)

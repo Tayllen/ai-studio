@@ -1,5 +1,12 @@
 """Only finite, non-secret diagnostics may cross a provider boundary. No SDK imports."""
 import re
+import time
+from collections.abc import Mapping
+from email.utils import parsedate_to_datetime
+
+
+WAIT_REASONS = {'provider_quota': 'quota', 'provider_balance': 'quota', 'provider_rate': 'rate'}
+MAX_WAIT = 31 * 86400
 import subprocess
 
 
@@ -36,7 +43,7 @@ class ProviderFailure(RuntimeError):
         self.status = _status(status)
         # Keep only bounded numeric metadata locally, never headers or response text.
         self.retry_after = (retry_after if type(retry_after) is int and
-                            0 < retry_after <= 86400 and self.code == 'provider_rate' else 0)
+                            0 < retry_after <= MAX_WAIT and self.code in WAIT_REASONS else 0)
         parts = [NAMES[self.provider], f'HTTP {self.status}' if self.status else '', MESSAGES[self.code]]
         super().__init__(' · '.join(part for part in parts if part))
 
@@ -66,7 +73,7 @@ _CODES = {
     'insufficient_credits': 'balance', 'insufficient_balance': 'balance', 'payment_required': 'balance',
     'insufficient_quota': 'quota', 'usage_limit_reached': 'quota', 'quota_exceeded': 'quota',
     'usage_limit_exceeded': 'quota', 'billing_hard_limit_reached': 'quota',
-    'usage_not_included': 'quota', 'context_window_exceeded': 'request',
+    'usage_not_included': 'quota', 'usage_limit': 'quota', 'quota_exhausted': 'quota', 'context_window_exceeded': 'request',
     'unauthorized': 'auth', 'server_overloaded': 'unavailable',
     'rate_limit_exceeded': 'rate', 'rate_limit_error': 'rate', 'rate_limited': 'rate',
     'model_not_found': 'model', 'unsupported_model': 'model', 'model_not_supported': 'model',
@@ -82,12 +89,12 @@ def _classify(provider, status, codes, hint='', default=None):
                   for value in codes if isinstance(value, str) and len(value) <= 80)
     code = next((_CODES[c] for c in normalized if c in _CODES), None)
     text = hint[:2048].lower() if isinstance(hint, str) else ''
-    if not code and status in (0, 400, 402, 403, 404, 429):
+    if code in (None, 'rate') and status in (0, 400, 402, 403, 404, 429):
         if re.search(r'insufficient (?:balance|credits)|not enough credits|out of credits', text):
             code = 'balance'
-        elif re.search(r'usage limit (?:has been )?(?:reached|exceeded)|hit your usage limit|insufficient_quota|exceeded your current quota', text):
+        elif re.search(r'usage limit (?:has been )?(?:reached|exceeded)|hit your usage limit|exceeded your current quota|insufficient[_ ]quota|quota (?:exceeded|exhausted)', text):
             code = 'quota'
-        elif re.search(r'model.{0,100}(?:not supported|does not exist|not found|not available)|unsupported model', text):
+        elif not code and re.search(r'model.{0,100}(?:not supported|does not exist|not found|not available)|unsupported model', text):
             code = 'model'
     if not status and not code:
         if re.search(r'not logged in|please (?:log|sign) in|unauthorized|invalid api key|authentication failed', text):
@@ -96,10 +103,54 @@ def _classify(provider, status, codes, hint='', default=None):
             code = 'rate'
         elif re.search(r'timed out|request timeout|deadline exceeded', text):
             code = 'timeout'
-        elif re.search(r'connection (?:reset|refused)|error sending request|name resolution|dns error|network is unreachable', text):
+        elif re.search(r'connection (?:reset|refused|closed)|stream disconnected|error sending request|name resolution|dns error|network is unreachable', text):
             code = 'network'
     code = code or _HTTP.get(status) or ('unavailable' if status >= 500 else default)
+    # Never grant an unattended retry to an authentication or permission failure,
+    # even when the payload contains a contradictory quota/rate error.
+    if status in (401, 403) or default in ('auth', 'denied'):
+        code = _HTTP[status] if status in (401, 403) else default
     return ProviderFailure('provider_' + code if code else 'provider', provider, status)
+
+
+def _timing(failure, fields, headers=None):
+    """Keep only bounded durations from structured transport errors, never account data."""
+    if failure.code not in WAIT_REASONS:
+        return failure
+    now = int(time.time())
+    delays = []
+
+    def add(value, absolute=False):
+        if isinstance(value, str) and re.fullmatch(r'[0-9]{1,13}', value):
+            value = int(value)
+        if type(value) is not int:
+            return
+        if absolute:
+            if value >= 10**12:
+                value = (value + 999) // 1000
+            value -= now
+        if 0 < value <= MAX_WAIT:
+            delays.append(value)
+
+    for data in fields:
+        for key in ('retry_after', 'retryAfter', 'retry_after_seconds', 'resets_in_seconds', 'reset_after_seconds'):
+            add(data.get(key))
+        for key in ('reset_at', 'resets_at', 'resetAt', 'resetsAt', 'retry_at'):
+            add(data.get(key), True)
+    if isinstance(headers, Mapping):
+        value = headers.get('retry-after', headers.get('Retry-After'))
+        add(value)
+        if isinstance(value, str) and ',' in value and len(value) <= 64:
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is not None:
+                    add(int(date.timestamp()), True)
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        add(headers.get('x-ratelimit-reset', headers.get('X-RateLimit-Reset')), True)
+    if delays:
+        failure.retry_after = max(delays)
+    return failure
 
 
 def from_exception(exc, provider='unknown'):
@@ -128,7 +179,8 @@ def from_exception(exc, provider='unknown'):
         default = 'rate'
     elif 'PermissionDeniedError' in names:
         default = 'denied'
-    return _classify(provider, status, codes, error.get('message', ''), default)
+    failure = _classify(provider, status, codes, error.get('message', ''), default)
+    return _timing(failure, (error, body), getattr(getattr(exc, 'response', None), 'headers', None))
 
 
 def codex_failure(event, stderr=''):
@@ -146,15 +198,10 @@ def codex_failure(event, stderr=''):
         fields.extend([info, *(value for value in info.values() if isinstance(value, dict))])
     status = next((v for field in fields for key in ('http_status_code', 'httpStatusCode',
                    'status_code', 'http_status', 'code') if (v := _status(field.get(key)))), 0)
+    codes.extend(field.get(key) for field in fields[1:] for key in ('code', 'type'))
     for text in (hint, stderr[-2048:] if isinstance(stderr, str) else ''):
         match = re.search(r'\b(?:HTTP(?:/[0-9.]+)?|(?:unexpected )?status(?: code)?)[: =]+([45][0-9]{2})\b', text, re.I)
         result = _classify('codex', status or (_status(match[1]) if match else 0), codes, text)
-        if result.code == 'provider_rate':
-            seconds = next((int(str(v)) for field in fields for k in
-                            ('retry_after', 'retryAfter', 'retry_after_seconds')
-                            if type(v := field.get(k)) in (str, int) and re.fullmatch('[0-9]{1,5}', str(v))
-                            and 0 < int(str(v)) <= 86400), 0)
-            return ProviderFailure(result.code, 'codex', result.status, retry_after=seconds)
         if result.code != 'provider' or result.status:
-            return result
+            return _timing(result, fields)
     return ProviderFailure(provider='codex')

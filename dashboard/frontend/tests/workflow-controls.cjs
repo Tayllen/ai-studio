@@ -18,8 +18,9 @@ function helper(name, imports = {}) {
   return exports
 }
 const diagnostics = helper('jobFailure')
+const waits = helper('modelWait', { './jobFailure': diagnostics })
 const stages = helper('executionStages', { './jobFailure': diagnostics })
-const planning = helper('planAcceptance', { './jobFailure': diagnostics, './workflow': helper('workflow') })
+const planning = helper('planAcceptance', { './jobFailure': diagnostics, './workflow': helper('workflow', { './modelWait': waits }) })
 const source = compileScript(descriptor, { id: 'fixture' }).content
 const javascript = ts.transpileModule(source, { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022
@@ -31,6 +32,9 @@ const emitted = []
 const failures = []
 const warnings = []
 const prompts = []
+const startBodies = []
+let expectedAuto = false
+let getFixture
 const selected = vue.ref('')
 let promptResult = async () => ({value:'fixture'})
 let cleanup
@@ -44,6 +48,8 @@ let currentJob = job, rejected = false
 const data = { thread: 'test-thread', nodes: [], events: [], checkpoints: [], completed: 1, total: 2 }
 const imports = {
   '../utils/jobFailure': diagnostics,
+  '../utils/modelWait': waits,
+  '../components/WaitTime.vue': { default: {} },
   '../utils/planAcceptance': planning,
   '../utils/executionStages': stages,
   '../components/ExecutionStages.vue': { default: {} },
@@ -52,14 +58,20 @@ const imports = {
   'element-plus': {
     ElMessage: { error: e => failures.push(e), warning: e => warnings.push(e), success() {} },
     ElMessageBox: { confirm: async message => { confirmations.push(message); return true }, prompt: async (message, title, options) => {
-      prompts.push({message,title})
+      const box = {cancelled:false, render:() => message({cancel:() => {box.cancelled=true}})}
+      const content = box.render().children
+      const input = () => box.render().children[1].children[0].props
+      assert.equal(input().type,'checkbox'); assert.equal(input().checked,false)
+      assert.match(content[1].children[1],/本次启动.*额度.*限流.*自动从断点恢复/)
+      assert.match(content[2].children,/重发未完成.*消耗额度.*本次最多自动尝试 3 次.*时间未知.*逐步延长间隔.*暂停.*撤销授权/)
+      prompts.push({message:content[0].children,title})
       assert.equal(options.inputType,'password');assert.equal(options.inputValue,'')
-      return promptResult()
+      return promptResult({box,input,toggle:checked => input().onChange({target:{checked}})})
     } }
   },
   'lucide-vue-next': {},
   '../services/monitorProjects': { rememberSubmitted() {}, useMonitorProjects: () => ({ selected, project: vue.ref() }) },
-  '../services/api': { api: async url => url.endsWith('/workflow') ? { workflow: data } : { ...currentJob } }
+  '../services/api': { api: async url => getFixture ? getFixture(url) : url.endsWith('/workflow') ? { workflow: data } : { ...currentJob } }
 }
 async function request(url, options) {
   assert.equal(options.method, 'POST')
@@ -70,8 +82,15 @@ async function request(url, options) {
   posts.push(url)
   if (rejected) return {ok:false, status:409, json:async () => ({detail:'do-not-display /private/file'})}
   if (start) {
-    assert.deepEqual(JSON.parse(options.body), { updated_at:job.updated_at })
+    const body = JSON.parse(options.body)
+    startBodies.push(body)
+    assert.deepEqual(body, expectedAuto ? { updated_at:job.updated_at, auto_resume:true } : { updated_at:job.updated_at })
     if (key !== 'fixture') return { ok:false, status:401, json:async()=>({detail:key}) }
+  }
+  if (waits.isModelWait(currentJob.status)) {
+    assert.match(url,/\/(resume|pause|cancel)$/); assert.equal(options.body,undefined)
+    const status = url.endsWith('/resume') ? 'awaiting_start' : url.endsWith('/pause') ? 'paused' : 'cancelled'
+    return {ok:true,json:async()=>({...job,status,result:null,auto_resume:false,resume_at:null})}
   }
   if (currentJob.status === 'stage_waiting') {
     assert.match(url,/\/(resume|cancel)$/); assert.equal(options.body,undefined)
@@ -362,7 +381,7 @@ async function checkStages(vm) {
     const safe = executionStages({...waiting,result:{stages:invalid}})
     assert(safe.incomplete && safe.waiting); assert.doesNotMatch(JSON.stringify(safe),/RAW_STAGE|P01/)
   }
-  const graph = helper('planGraph',{'../services/monitorProjects':{}})
+  const graph = helper('planGraph',{'../services/monitorProjects':{},'./modelWait':waits})
   const stale = [{id:'T1',status:'completed'},{id:'T2',status:'running',elapsed_ms:600,wait_ms:5}]
   const rows = graph.mergedTasks('stage_waiting',null,stale,true)
   assert.deepEqual(rows.map(row=>row.status),['completed','stage_waiting']); assert.equal(rows[1].elapsed_ms,undefined)
@@ -393,6 +412,121 @@ async function checkStages(vm) {
   assert.equal(vm.detail.value.status,'cancelled'); assert.equal(vm.stages.value,null)
   assert.equal(prompts.length,asks); assert.equal(streams.length,connections)
   assert.deepEqual(posts.slice(start),['resume','cancel'].map(name=>`/api/jobs/${job.id}/${name}`))
+}
+async function checkWaits(vm) {
+  const { modelWait, unixSecond, countdown } = waits
+  const wake = 1893456000, retry = wake - 60
+  const wait = {reason:'quota',provider:'codex',retry_at:retry,task_id:'T001'}
+  const quota = {...job,status:'quota_waiting',auto_resume:true,resume_at:wake,
+    result:{status:'quota_waiting',success:false,wait}}
+  const rate = {...job,status:'rate_waiting',result:{wait:{reason:'rate',provider:'openrouter',retry_at:null,task_id:null}}}
+  const original = structuredClone(quota)
+  assert.equal(modelWait(job),null); assert.equal(modelWait({...quota,status:'completed'}),null)
+  assert.equal(modelWait(null),null); assert.equal(modelWait({status:'__proto__'}),null)
+  assert.deepEqual(modelWait(quota),{label:'等待额度重置',provider:'Codex',task:'T001',reference:'预计额度重置',
+    retryAt:retry,auto:true,resumeAt:wake})
+  assert.deepEqual(modelWait(rate),{label:'等待限流解除',provider:'OpenRouter',task:null,reference:'建议重试时间',
+    retryAt:null,auto:false,resumeAt:null})
+  assert.equal(modelWait({...rate,resume_at:wake}).resumeAt,null)
+  assert.equal(modelWait({...quota,auto_resume:false}).resumeAt,null)
+  for (const bad of ['true',1,[],{},null]) {
+    const view = modelWait({...quota,auto_resume:bad}); assert.equal(view.auto,null); assert.equal(view.resumeAt,null)
+  }
+  assert.equal(unixSecond(0),0); assert.equal(unixSecond(253402300799),253402300799)
+  for (const bad of [undefined,null,'',String(wake),false,true,[],{},-1,1.1,NaN,Infinity,253402300800,wake*1000,Number.MAX_SAFE_INTEGER]) {
+    const view = modelWait({...quota,resume_at:bad,result:{wait:{...wait,retry_at:bad}}})
+    assert.equal(view.retryAt,null); assert.equal(view.resumeAt,null)
+  }
+  for (const bad of [undefined,[],null,'RAW_FIXTURE',{wait:{...wait,reason:'rate'}},{status:'completed',wait},
+      {wait:{reason:'quota',provider:'<img src=RAW_FIXTURE>',task_id:'../RAW_FIXTURE',retry_at:'RAW_FIXTURE'}}]) {
+    const view = modelWait({...quota,result:bad})
+    assert.equal(view.provider,'未知'); assert.equal(view.task,null); assert.equal(view.retryAt,null)
+    assert.doesNotMatch(JSON.stringify(view),/RAW_FIXTURE/)
+  }
+  assert.equal(countdown(86400 + 3661),'1 天 01:01:01'); assert.equal(countdown(3),'00:00:03')
+  assert.deepEqual(JSON.parse(planning.detailJson(quota.result,'result')),{success:false,status:'quota_waiting'})
+  assert.deepEqual(quota,original)
+  const file = path.join(__dirname,'../src/components/WaitTime.vue')
+  const panel = parse(fs.readFileSync(file,'utf8'),{filename:file}); assert.deepEqual(panel.errors,[])
+  const component = compileScript(panel.descriptor,{id:'wait-fixture',inlineTemplate:true}), exports = {}
+  new Function('exports','require',ts.transpileModule(component.content,{compilerOptions:{
+    module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022
+  }}).outputText)(exports,key => {assert(key === 'vue' || key === '../utils/modelWait');return key === 'vue' ? vue : waits})
+  const render = (at,attempt=false) => require('vue/server-renderer').renderToString(vue.h(exports.default,{at,label:'参考',attempt}))
+  assert.match(await render(null),/时间未知/); assert.match(await render(0),/已到参考时间，恢复情况待确认/)
+  assert.match(await render(1,true),/已到计划时间，等待服务端更新/)
+  assert.match(await render(Math.floor(Date.now()/1000)+80),/还剩 00:01:/)
+  assert.doesNotMatch(await render(wake*1000),/Invalid|NaN|还剩|已恢复/)
+  const graph = helper('planGraph',{'../services/monitorProjects':{},'./modelWait':waits})
+  const start = posts.length, asks = prompts.length
+  const newest = {...quota,updated_at:'2026-01-01T00:00:00.000990+08:00'}
+  const older = {...job,updated_at:'2026-01-01T00:00:00.000432+08:00'}
+  currentJob = newest; vm.jobs.value = [{...newest}]; await vm.openDetail(newest)
+  currentJob = older; await vm.readDetail(job.id)
+  assert.equal(vm.applyUpdate(older),false); assert.equal(vm.detail.value.updated_at,newest.updated_at)
+  assert.equal(vm.jobs.value[0].status,'quota_waiting'); assert.equal(vm.waiting.value.resumeAt,wake)
+  for (const record of [quota,rate]) {
+    const { status } = record
+    assert(vm.mayPause.includes(status) && vm.mayResume.includes(status) && vm.mayCancel.includes(status) && vm.settled.includes(status))
+    assert.equal(vm.states[status],modelWait(record).label)
+    const graphRows = graph.mergedTasks(status,null,[{id:'T1',status:'running',elapsed_ms:20},{id:'T2',status:'completed'}],true)
+    assert.deepEqual(graphRows.map(row=>row.status),[status,'completed']); assert.equal(graphRows[0].elapsed_ms,undefined)
+    currentJob = {...job,result:quota.result,auto_resume:true,resume_at:wake}
+    vm.jobs.value = [{...job}]; await vm.openDetail(currentJob)
+    const stream = streams.at(-1), total = streams.length
+    const delayed = Promise.withResolvers()
+    getFixture = () => delayed.promise
+    const old = vm.readDetail(job.id)
+    stream.update({status,workflow:data}); assert(stream.closed)
+    assert.equal(vm.detail.value.result,null); assert(vm.syncingWait.value); assert.equal(vm.waiting.value.resumeAt,null)
+    delayed.resolve({...job}); await old
+    assert.equal(vm.detail.value.status,status); assert.equal(vm.jobs.value[0].status,status)
+    stream.update({status:'developing',workflow:null}); assert.equal(vm.detail.value.status,status)
+    const pending = Promise.withResolvers()
+    getFixture = () => pending.promise
+    const obsolete = vm.readDetail(job.id)
+    getFixture = null; currentJob = record; await vm.readDetail(job.id)
+    pending.resolve({...job}); await obsolete
+    assert(!vm.syncingWait.value); assert.equal(vm.failure.value,null); assert.deepEqual(vm.waiting.value,modelWait(record))
+    assert.equal(streams.length,total); assert.equal(vm.streamState.value,'最近记录')
+    const confirms = confirmations.length, before = posts.length
+    for (const op of ['approve','retry','start']) await vm.action(record,op)
+    await vm.startDevelopment(record); assert.equal(confirmations.length,confirms); assert.equal(posts.length,before)
+    const stale = vm.action(record,'resume'); vm.jobs.value = [{...record,status:'approved'}]; await stale
+    vm.jobs.value = [{...record}]
+    const changed = vm.action(vm.jobs.value[0],'pause'); vm.jobs.value[0].updated_at='newer'; await changed
+    vm.jobs.value = [record]
+    const switchWait = vm.action(record,'cancel'); vm.detail.value = status === quota.status ? rate : quota; await switchWait
+    assert.equal(posts.length,before)
+    for (const [op,after] of [['pause','paused'],['cancel','cancelled'],['resume','awaiting_start']]) {
+      vm.jobs.value = [record]; await vm.openDetail(record); await vm.action(record,op)
+      if (op === 'pause') assert.match(confirmations.at(-1),/撤销.*自动恢复授权/)
+      if (op === 'resume') assert.match(confirmations.at(-1),/待启动开发.*授权启动/)
+      assert.equal(vm.detail.value.status,after); assert.equal(vm.waiting.value,null)
+      assert.equal(vm.detail.value.auto_resume,false); assert.equal(streams.length,total)
+    }
+  }
+  assert.deepEqual(posts.slice(start),Array(2).fill(['pause','cancel','resume']).flat().map(name=>`/api/jobs/${job.id}/${name}`))
+  assert.equal(prompts.length,asks)
+  currentJob = {...job,status:'awaiting_start',auto_resume:true}
+  const ready = async () => { vm.jobs.value = [{...currentJob}]; await vm.openDetail(currentJob) }
+  await ready()
+  const before = posts.length
+  promptResult = async ({toggle,input}) => { toggle(true); assert(input().checked); throw 'cancel' }
+  await vm.startDevelopment(currentJob)
+  let dismissed = false
+  promptResult = async ({toggle,box,input}) => {
+    toggle(true); selected.value = 'other'; dismissed = box.cancelled && !input().checked; return {value:'fixture'}
+  }
+  await vm.startDevelopment(currentJob); assert(dismissed); assert.equal(posts.length,before)
+  await ready(); expectedAuto = true
+  promptResult = async ({toggle}) => { toggle(true); return {value:'fixture'} }
+  await vm.startDevelopment(currentJob); assert.equal(vm.jobs.value[0].status,'approved')
+  await ready(); expectedAuto = false
+  promptResult = async ({toggle}) => { toggle(true); toggle(false); return {value:'fixture'} }
+  await vm.startDevelopment(currentJob)
+  assert.deepEqual(startBodies.slice(-2),[{updated_at:job.updated_at,auto_resume:true},{updated_at:job.updated_at}])
+  assert.deepEqual(posts.slice(before),Array(2).fill(`/api/jobs/${job.id}/start`))
 }
 async function test() {
   const vm = compiled.default.setup({}, { expose() {}, emit: (...args) => emitted.push(args) })
@@ -499,9 +633,10 @@ async function test() {
   rejected = false
   await checkPlanning(vm)
   await checkStages(vm)
+  await checkWaits(vm)
   cleanup()
   assert(streams.every(stream => stream.closed))
   assert.deepEqual(failures, [])
-  console.log('Vue setup: stage preview/records, stopped SSE and explicit resume, safe failures, bounded plan review, routing, approval gates and retry, credential-free controls, start credential scope, stale binding, wrong key and duplicate click OK')
+  console.log('Vue setup: quota/rate waiting, distinct clocks, authorization reset, revoke/resume/cancel, stale reads, stage preview/records, stopped SSE and explicit resume, safe failures, bounded plan review, routing, approval gates and retry, credential-free controls, start credential scope, stale binding, wrong key and duplicate click OK')
 }
 test().catch(error => { console.error(error); process.exitCode = 1 })

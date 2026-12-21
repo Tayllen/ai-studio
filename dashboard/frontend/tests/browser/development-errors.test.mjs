@@ -31,6 +31,7 @@ async function assets() {
   const view = await compileView('src/views/Development.vue', 'data-v-development')
   const panel = await compileView('src/components/PlanAcceptance.vue', 'data-v-plan-acceptance')
   const stages = await compileView('src/components/ExecutionStages.vue', 'data-v-execution-stages')
+  const clock = await compileView('src/components/WaitTime.vue', 'data-v-wait-time')
   const appStyle = parse(await read('src/App.vue')).descriptor.styles[0].content
   const init = `(() => {
     const active = Vue.ref('')
@@ -43,6 +44,9 @@ async function assets() {
     const require = name => { if (!Object.hasOwn(imports,name)) throw Error('unexpected module'); return imports[name] }
     imports['../services/api'] = ${moduleSource(await read('src/services/api.ts'))}
     imports['../utils/jobFailure'] = imports['./jobFailure'] = ${moduleSource(await read('src/utils/jobFailure.ts'))}
+    imports['../utils/modelWait'] = imports['./modelWait'] = ${moduleSource(await read('src/utils/modelWait.ts'))}
+    imports['../components/WaitTime.vue'] = ${clock.module}
+    imports['../components/WaitTime.vue'].default.__scopeId = '${clock.id}'
     imports['./workflow'] = ${moduleSource(await read('src/utils/workflow.ts'))}
     imports['../utils/planAcceptance'] = ${moduleSource(await read('src/utils/planAcceptance.ts'))}
     imports['../components/PlanAcceptance.vue'] = ${panel.module}
@@ -62,7 +66,7 @@ async function assets() {
     ['/vue.js',{contentType:'application/javascript',body:await read('node_modules/vue/dist/vue.runtime.global.prod.js')}],
     ['/element.js',{contentType:'application/javascript',body:await read('node_modules/element-plus/dist/index.full.min.js')}],
     ['/theme.css',{contentType:'text/css',body:[await read('node_modules/element-plus/dist/index.css'),
-      await read('node_modules/element-plus/theme-chalk/dark/css-vars.css'),appStyle,view.css,panel.css,stages.css].join('\n')}],
+      await read('node_modules/element-plus/theme-chalk/dark/css-vars.css'),appStyle,view.css,panel.css,stages.css,clock.css].join('\n')}],
     ['/view.js',{contentType:'application/javascript',body:init}]
   ])
 }
@@ -387,4 +391,142 @@ test('Staged development: estimates, real progress, environment wait and explici
   await button(detail,'启动开发').waitFor(); assert.equal(await panel.count(),0)
   assert.equal(await button(row(1),'继续').count(),0); assert.equal(await dialog.count(),0)
   await context.close(); assert.deepEqual(errors,[]); assert.deepEqual(writes,[resume])
+})
+
+test('Model waits: independent reference and attempt clocks, malformed data, explicit controls only', {timeout:55000}, async t => {
+  const now = 1893456000
+  const queue = ['额度等待样例','限流等待样例','异常时间样例','未知重试样例','旧任务样例'].map((title,i) => ({
+    ...jobs[i], title, status:i === 4 ? 'paused' : i % 2 ? 'rate_waiting' : 'quota_waiting'
+  }))
+  const wait = {reason:'quota',provider:'codex',task_id:'T001',retry_at:now+65}
+  const payloads = [
+    {auto_resume:true,resume_at:now+185,result:{status:'quota_waiting',success:false,wait,internal:hidden},requirement:longText},
+    {auto_resume:false,resume_at:now+20,result:{wait:{reason:'rate',provider:'openrouter',task_id:null,retry_at:now+75}}},
+    {auto_resume:'true',resume_at:now+30,result:{wait:{...wait,provider:hidden,task_id:`<img src=${hidden}>`,retry_at:now*1000}}},
+    {auto_resume:true,resume_at:null,result:{wait:{reason:'rate',provider:'unknown',task_id:null,retry_at:null}}},
+    {result:{wait:{...wait,provider:hidden}}}
+  ]
+  const {page,context,errors,writes,row,open,holdFirst,held,release,returned} = await mount(t,queue,payloads,i => i ? null : {
+    thread:'fixture',total:2,completed:1,status:'generation_failed',events:[],checkpoints:[],
+    nodes:[{id:'T001',role:'backend',status:'running',issue:{message:hidden}},{id:'T002',role:'tester',status:'completed'}]
+  })
+  const detail = page.locator('.job-detail'), panel = page.getByTestId('model-wait')
+  const ref = page.getByTestId('retry-at'), auto = page.getByTestId('resume-at'), dialog = page.locator('.el-message-box:visible')
+  const fixTime = seconds => page.clock.setFixedTime(new Date(seconds * 1000))
+  await fixTime(now); await open(0); await panel.waitFor(); await detail.locator('.workflow-panel').waitFor()
+  assert.match(await row(0).innerText(),/等待额度重置/); assert.match(await panel.innerText(),/Codex[\s\S]*T001[\s\S]*未交付/)
+  assert.match(await ref.innerText(),/预计额度重置（参考）[\s\S]*00:01:05/)
+  assert.match(await auto.innerText(),/已授权自动尝试[\s\S]*00:03:05/)
+  assert.equal(await ref.locator('time').getAttribute('datetime'),new Date((now+65)*1000).toISOString())
+  assert.equal(await auto.locator('time').getAttribute('datetime'),new Date((now+185)*1000).toISOString())
+  assert.doesNotMatch(await detail.innerText(),/RAW_FIXTURE|执行结果|运行中|代码生成失败|节点执行失败|quota_waiting|任务失败/)
+  assert.equal(await page.getByTestId('job-failure').count(),0)
+  for (const name of ['暂停','继续','取消']) assert.equal(await button(row(0),name).count(),1)
+  for (const name of ['启动开发','重试','确认规划']) assert.equal(await button(row(0),name).count(),0)
+  for (const width of [1360,390]) {
+    await page.setViewportSize({width,height:844})
+    assert(await panel.evaluate(el => el.getBoundingClientRect().right <= innerWidth + 1 &&
+      [el,...el.querySelectorAll('header,.wait-time,.wait-actions')].every(item => item.scrollWidth <= item.clientWidth + 1)))
+  }
+  await fixTime(now+66); await ref.getByText(/已到参考时间/).waitFor(); await auto.getByText(/00:01:59/).waitFor()
+  await fixTime(now+190); await auto.getByText(/已到计划时间，等待服务端更新/).waitFor()
+  assert.doesNotMatch(await panel.innerText(),/已恢复成功|已自动启动|NaN|Invalid Date/); assert.deepEqual(writes,[])
+  await page.setViewportSize({width:1360,height:900})
+  await open(1); await panel.filter({hasText:'OpenRouter'}).waitFor()
+  assert.match(await row(1).innerText(),/等待限流解除/); assert.match(await ref.innerText(),/建议重试时间（参考）/)
+  assert.match(await panel.innerText(),/未授权自动恢复.*手动继续/); assert.equal(await auto.count(),0)
+  await open(2); await panel.filter({hasText:'授权状态待核对'}).waitFor()
+  assert.match(await ref.innerText(),/时间未知/); assert.equal(await auto.count(),0)
+  assert.doesNotMatch(await detail.innerHTML(),/RAW_FIXTURE|<img|Invalid Date|NaN|还剩/)
+  await open(3); await auto.getByText('时间未知').waitFor(); assert.match(await ref.innerText(),/时间未知/)
+  assert.match(await panel.innerText(),/尚无有效的自动尝试时间/); assert.doesNotMatch(await panel.innerText(),/已恢复|已自动启动/)
+  assert.equal(await panel.locator('time').count(),0)
+  await open(4); await detail.getByText(queue[4].title,{exact:true}).waitFor()
+  assert.equal(await panel.count(),0); assert.doesNotMatch(await detail.innerText(),/RAW_FIXTURE|retry_at/)
+  assert.deepEqual(writes,[])
+  const allowed = [[0,'pause','paused'],[1,'resume','awaiting_start'],[3,'cancel','cancelled']]
+  const paths = allowed.map(([i,action]) => `/api/jobs/${queue[i].id}/${action}`)
+  for (const [n,[i,,status]] of allowed.entries()) {
+    await context.route(origin + paths[n],async route => {
+      const request = route.request()
+      if (writes.length !== n || request.method() !== 'POST' || request.postData() != null ||
+          Object.keys(await request.allHeaders()).some(k => /^(authorization|cookie|x-ai-studio-key)$/i.test(k))) {
+        errors.push('invalid control request'); return route.abort()
+      }
+      writes.push(paths[n]); Object.assign(queue[i],{status,updated_at:'2026-01-02'})
+      payloads[i] = {plan:{},result:null,auto_resume:false,resume_at:null}
+      return route.fulfill({json:{...queue[i],...payloads[i]}})
+    })
+  }
+  // Capture a read before pause. A late response must not restore the grant.
+  holdFirst(); await open(0); await held.promise
+  await button(row(0),'暂停').click(); await dialog.waitFor(); assert.match(await dialog.innerText(),/撤销.*自动恢复授权/)
+  assert.equal(await dialog.locator('input:visible').count(),0); await button(dialog,'确认').click()
+  await detail.getByText(/当前状态：\s*已暂停/).waitFor(); release.resolve(); await returned.promise
+  await dialog.waitFor({state:'hidden'}); assert.equal(await panel.count(),0); assert.deepEqual(writes,paths.slice(0,1))
+  await open(1); await panel.waitFor(); await button(panel,'继续').click(); await dialog.waitFor()
+  assert.match(await dialog.innerText(),/待启动开发.*授权启动/); assert.equal(await dialog.locator('input:visible').count(),0)
+  await button(dialog,'确认').click(); await button(detail,'启动开发').waitFor(); await dialog.waitFor({state:'hidden'})
+  assert.equal(await panel.count(),0); assert.deepEqual(writes,paths.slice(0,2))
+  await button(detail,'启动开发').click(); await dialog.locator('input[type=password]').waitFor()
+  assert(!(await dialog.getByRole('checkbox').isChecked())); await button(dialog,'取消').click(); await dialog.waitFor({state:'hidden'})
+  await open(3); await panel.waitFor(); await button(panel,'取消').click(); await button(dialog,'确认').click()
+  await detail.getByText(/当前状态：\s*已取消/).waitFor(); assert.equal(await panel.count(),0)
+  await context.close(); assert.deepEqual(errors,[]); assert.deepEqual(writes,paths)
+})
+
+test('Start prompt: opt-in is per attempt, scoped to one job; terminal SSE only updates the display', {timeout:45000}, async t => {
+  const queue = ['本次授权样例','默认授权样例'].map((title,i) => ({...jobs[i], title, status:'awaiting_start'}))
+  const payloads = queue.map(() => ({plan:{},result:null,auto_resume:true}))
+  const {page,context,errors,writes,row,open} = await mount(t,queue,payloads,() => null)
+  const dialog = page.locator('.el-message-box:visible'), checkbox = dialog.getByRole('checkbox')
+  const input = dialog.locator('input[type=password]'), detail = page.locator('.job-detail')
+  const prompt = async scope => {
+    await button(scope,'启动开发').click(); await input.waitFor()
+    assert.equal(await input.inputValue(),''); assert(!(await checkbox.isChecked()))
+    assert.match(await dialog.innerText(),/仅本次启动.*额度不足或限流.*自动从断点恢复[\s\S]*重发未完成.*消耗额度[\s\S]*本次最多自动尝试 3 次.*时间未知.*逐步延长间隔.*暂停.*撤销授权/)
+  }
+  const key = 'synthetic-only-start-key'
+  const calls = queue.map(job => `/api/jobs/${job.id}/start`)
+  let events = 0
+  for (const [i,job] of queue.entries()) {
+    await context.route(origin + calls[i], async route => {
+      const request = route.request(), headers = await request.allHeaders()
+      const expected = i ? {updated_at:job.updated_at} : {updated_at:job.updated_at,auto_resume:true}
+      if (i !== writes.length || request.method() !== 'POST' || headers['x-ai-studio-key'] !== key ||
+          headers.authorization || headers.cookie || request.postData()?.includes(key)) {
+        errors.push('invalid credential scope'); return route.abort()
+      }
+      try { assert.deepEqual(request.postDataJSON(),expected) } catch {errors.push('incorrect start body');return route.abort()}
+      writes.push(calls[i]); Object.assign(job,{status:'approved',updated_at:'2026-01-02'})
+      return route.fulfill({json:{...job,auto_resume:i === 0,plan:{},result:null}})
+    })
+  }
+  await context.route(origin + `/api/jobs/${queue[0].id}/events`, async route => {
+    const req = route.request()
+    if (events++ || req.method() !== 'GET' || req.postData() != null ||
+        Object.keys(await req.allHeaders()).some(k => /^(authorization|cookie|x-ai-studio-key)$/i.test(k))) {
+      errors.push('unexpected event stream'); return route.abort()
+    }
+    queue[0].status = 'rate_waiting'; queue[0].updated_at = '2026-01-03'
+    payloads[0] = {auto_resume:true,resume_at:1,result:{wait:{reason:'rate',provider:'openrouter',retry_at:null,task_id:'T002'}}}
+    return route.fulfill({contentType:'text/event-stream',body:'data: {"status":"rate_waiting","workflow":null}\n\n'})
+  })
+  await open(0); await button(detail,'启动开发').waitFor(); await prompt(detail)
+  await checkbox.check(); await input.fill(key); await button(dialog,'取消').click(); await dialog.waitFor({state:'hidden'})
+  await prompt(detail); await checkbox.check(); await input.fill(key)
+  await page.evaluate(() => window.selectFixture('another-job')); await dialog.waitFor({state:'hidden'})
+  assert.deepEqual(writes,[]); await open(0); await prompt(detail)
+  await page.setViewportSize({width:390,height:844})
+  assert(await dialog.evaluate(el => el.getBoundingClientRect().right <= innerWidth+1 && el.scrollWidth <= el.clientWidth+1))
+  await checkbox.check(); await input.fill(key); await button(dialog,'启动开发').click(); await dialog.waitFor({state:'hidden'})
+  await page.getByTestId('model-wait').filter({hasText:'等待限流解除'}).waitFor()
+  await page.getByTestId('resume-at').filter({hasText:'已到计划时间'}).waitFor({timeout:8000})
+  assert.match(await detail.innerText(),/OpenRouter[\s\S]*T002/); assert.equal(events,1); assert.deepEqual(writes,[calls[0]])
+  await page.setViewportSize({width:1360,height:900}); await prompt(row(1))
+  await input.fill(key); await button(dialog,'启动开发').click(); await dialog.waitFor({state:'hidden'})
+  await row(1).getByText(/已授权.*排队中/).waitFor(); assert.equal(events,1)
+  assert(await page.evaluate(key => !document.body.innerText.includes(key) &&
+    !JSON.stringify([localStorage,sessionStorage]).includes(key),key))
+  await context.close(); assert.deepEqual(errors,[]); assert.deepEqual(writes,calls)
 })
